@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "url"
+  ],
+  "additionalProperties": true,
+  "description": "Lifecycle settings. Unrecognized keys are accepted with a warning. URL syntax, scheme, host and credential ambiguity are additionally validated by the plugin at check and open; where the URL may point (loopback, private and metadata hosts, plaintext) is judged by core's egress policy for the declared endpoint.",
+  "properties": {
+    "url": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "HTTP(S) URL to POST hook envelopes to (the port is the one the URL states, else the scheme default 80 or 443). Ambiguous URLs and credentials that cannot be sent as Basic authorization (an encoded colon in the user, non-UTF-8 or control characters after decoding) are refused by the plugin; where it may point (loopback, private, link-local and metadata hosts, plaintext) is judged by core's egress policy. References are resolved by the host before lifecycle validation."
+    },
+    "timeout_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 18446744073709551615,
+      "default": 5000,
+      "description": "The 1.x per-op timeout in milliseconds. Supplied unsigned integer tokens are clamped to [1, 5000] and moved to core's limits.timeout_ms when the hook opens; an explicit null is dropped and sets no limit.",
+      "x-busbar-integer-token": "unsigned"
+    }
+  },
+  "x-busbar-settings-profile": "integer-token-v1"
+}
