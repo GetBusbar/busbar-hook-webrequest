@@ -515,3 +515,72 @@ fn invalid_decoded_userinfo_is_refused_without_echoing_credentials() {
         assert!(validate_target_url(raw).is_ok(), "{raw}");
     }
 }
+
+/// DEPENDENCY-LADDER S31: the alternate IPv4 spellings, judged at the guard's entry points the way
+/// an operator's URL reaches them. `url` canonicalises an `http(s)` host (WHATWG host parsing:
+/// hex, octal, decimal and short-dotted IPv4, IPv6 brackets, one trailing root `.`), so every
+/// loopback spelling is the loopback sidecar and every other one is judged as the address it is.
+#[test]
+fn alternate_ipv4_spellings_are_judged_as_the_address_they_name() {
+    for loopback in [
+        "http://0x7f000001:8080/x",
+        "http://0X7F000001/x",
+        "http://017700000001/x",
+        "http://2130706433/x",
+        "http://2130706434/x",
+        "http://127.1/x",
+        "http://127.0.1/x",
+        "http://0177.1/x",
+        "http://0x7f.1/x",
+        "http://127.0.0.1./x",
+        "http://127.256/x",
+        "http://localhost./x",
+        "http://LOCALHOST/x",
+        "http://a.localhost/x",
+        "http://[::1]/x",
+        "http://[::ffff:7f00:1]/x",
+    ] {
+        let u = url(loopback);
+        assert!(host_is_loopback(&u), "{loopback} is loopback");
+        assert!(!host_is_blocked(&u), "{loopback} is the sidecar carve-out");
+    }
+    for internal in [
+        "http://2852039166/x",
+        "http://0xa9fea9fe/x",
+        "http://0251.0376.0251.0376/x",
+        "http://0xa9.0xfe.0xa9.0xfe/x",
+        "http://169.254.43518/x",
+        "http://10.1/x",
+        "http://012.1/x",
+        "http://0/x",
+        "http://169.254.169.254./x",
+        "http://[::ffff:a9fe:a9fe]/x",
+    ] {
+        let u = url(internal);
+        assert!(!host_is_loopback(&u), "{internal} is not loopback");
+        assert!(host_is_blocked(&u), "{internal} is internal");
+    }
+    for public in [
+        "https://8.8.8.8/x",
+        "https://0x8080808/x",
+        "https://134744072/x",
+    ] {
+        let u = url(public);
+        assert!(!host_is_loopback(&u), "{public}");
+        assert!(!host_is_blocked(&u), "{public}");
+    }
+}
+
+/// DEPENDENCY-LADDER S31, the one named change: a URL whose scheme is not `http(s)` keeps its host
+/// as opaque text, so a host there that spells an alternate IPv4 is never read as the loopback
+/// sidecar: it is blocked, and not loopback (refuse rather than guess). `validate_target_url`
+/// refuses such a scheme before the guard anyway; this pins the guard on its own. Red on the
+/// hand-written alternate-loopback parser, which read `2130706433` as 127.0.0.1.
+#[test]
+fn red_an_opaque_host_spelling_an_alternate_ipv4_is_blocked() {
+    for opaque in ["foo://2130706433/x", "foo://0x7f000001/x", "foo://127.1/x"] {
+        let u = url(opaque);
+        assert!(host_is_blocked(&u), "{opaque}");
+        assert!(!host_is_loopback(&u), "{opaque}");
+    }
+}
