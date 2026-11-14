@@ -142,14 +142,7 @@ fn scheme_is(url: &url::Url, want: &str) -> bool {
 /// hop must stay on loopback so a payload — which may carry granted prompt/user content — is never sent
 /// in cleartext to a remote host). Any embedded `user:pass@` userinfo is masked out of every error.
 pub fn validate_target_url(raw: &str) -> Result<url::Url, String> {
-    refuse_target_url(raw).map_err(|reason| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of a refused url, built once at open or configure"
-        )]
-        let text = format!("{ALIAS}: {reason}");
-        text
-    })
+    refuse_target_url(raw).map_err(|reason| format!("{ALIAS}: {reason}"))
 }
 
 /// [`validate_target_url`] with the refusal's reason WITHOUT the `webrequest: ` prefix, for a caller
@@ -161,16 +154,8 @@ pub fn refuse_target_url(raw: &str) -> Result<url::Url, String> {
     if let Some(refusal) = ambiguous_url(raw) {
         return Err(refusal);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal text of an unparsable url, built once at open or configure"
-    )]
     let url = ParsedUrl::parse(raw).map_err(|e| format!("settings.url is not a valid URL: {e}"))?;
     if !(scheme_is(&url, "https") || scheme_is(&url, "http")) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of a url with another scheme, built once at open or configure"
-        )]
         return Err(format!(
             "settings.url must be an http:// or https:// URL (got '{}')",
             echo_of(echoable_scheme(url.scheme()), true)
@@ -182,10 +167,6 @@ pub fn refuse_target_url(raw: &str) -> Result<url::Url, String> {
         .windows(3)
         .any(|w| w.eq_ignore_ascii_case(b"%3a"))
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of an unusable user name, built once at open or configure"
-        )]
         return Err(
             "settings.url userinfo names a user containing an encoded ':', which Basic \
              authorization cannot carry (RFC 7617); the password goes after the first ':'"
@@ -197,10 +178,6 @@ pub fn refuse_target_url(raw: &str) -> Result<url::Url, String> {
         let valid_utf8 = std::str::from_utf8(&decoded).is_ok();
         drop(busbar_contract::abi::sdk::cred::Held::new(decoded));
         if !valid_utf8 {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text of undecodable userinfo, built once at open or configure"
-            )]
             return Err(
                 "settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"
                     .to_string(),
@@ -208,10 +185,6 @@ pub fn refuse_target_url(raw: &str) -> Result<url::Url, String> {
         }
     }
     if host_is_blocked(&url) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of a blocked host, built once at open or configure"
-        )]
         return Err(format!(
             "settings.url must not target a link-local/private/CGNAT/cloud-metadata host \
              (SSRF guard; loopback sidecars are allowed); got '{}'",
@@ -219,10 +192,6 @@ pub fn refuse_target_url(raw: &str) -> Result<url::Url, String> {
         ));
     }
     if scheme_is(&url, "http") && !host_is_loopback(&url) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of a plaintext remote url, built once at open or configure"
-        )]
         return Err(format!(
             "settings.url must use https:// for a non-loopback target (plaintext http:// is \
              only permitted for a loopback sidecar; the payload could otherwise be sent in cleartext); \
@@ -258,14 +227,7 @@ pub fn ambiguous_url(raw: &str) -> Option<String> {
 
     let refusal = sdk_url::ambiguous_url(shown, from_path)?;
     Some(match refusal.strip_prefix("settings: url ") {
-        Some(rest) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text of an ambiguous url, built once at open or configure"
-            )]
-            let text = format!("settings.url {rest}");
-            text
-        }
+        Some(rest) => format!("settings.url {rest}"),
         None => refusal,
     })
 }
@@ -351,7 +313,6 @@ fn display_url(url: &url::Url, cut_path: bool, cut_query: bool, cut_fragment: bo
         + path.len()
         + query.map_or(0, |q| q.len() + 1)
         + fragment.map_or(0, |f| f.len() + 1);
-    // busbar:expect(bp::fresh_buffer, reason = "error: the echoed url text is built once, at its exact size, for a refusal, a log line or the per-target scrub list, never for a served op")
     let mut out = String::with_capacity(capacity);
     out.push_str(prefix);
     out.push_str(userinfo);
@@ -397,10 +358,6 @@ pub fn secret_parts(url: &url::Url) -> Vec<String> {
                     parts.push(owned(value));
 
                     if value.contains('+') {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "config: each scrub part is built once per target, at open or configure"
-                        )]
                         parts.push(value.replace('+', " "));
                     }
                 }
@@ -419,6 +376,11 @@ pub fn secret_parts(url: &url::Url) -> Vec<String> {
     sdk_url::and_decoded(std::mem::take(&mut *parts))
 }
 
+/// An owned copy of one part of the target, for the scrub list.
+fn owned(text: &str) -> String {
+    text.to_owned()
+}
+
 /// `parts` in the order [`sdk_url::scrub`] cuts them, as it orders them: empty parts dropped,
 /// longest first (a stable sort), and a part equal to the one before it dropped. Done once per
 /// target so a failure's scrub has fewer parts to try; the SDK orders what it is handed again, which
@@ -439,138 +401,24 @@ pub fn cut_order(parts: Vec<String>) -> Parts {
     parts
 }
 
-/// Whether `text` holds `part`. A failure's words are short, where finding `part`'s first byte
-/// (`str::find` of an ASCII char is a `memchr`) and comparing there costs less than setting up
-/// `str::contains`'s searcher for every part. A longer text, whose scan could take `text` times
-/// `part` steps, or a part that starts outside ASCII goes to `str::contains`.
-fn holds(text: &str, part: &str) -> bool {
-    const SHORT: usize = 256;
-    let Some(&first) = part.as_bytes().first() else {
-        return true;
-    };
-    if part.len() > text.len() {
-        return false;
-    }
-    if text.len() > SHORT || !first.is_ascii() {
-        return text.contains(part);
-    }
-    let last = text.len() - part.len();
-    let mut from = 0;
-    // `from` is always just past an ASCII byte (or 0), so a char boundary.
-    while let Some(found) = text[from..].find(char::from(first)) {
-        let at = from + found;
-        if at > last {
-            return false;
-        }
-        if &text.as_bytes()[at..at + part.len()] == part.as_bytes() {
-            return true;
-        }
-        from = at + 1;
-    }
-    false
-}
-
-/// `parts` in the order [`sdk_url::scrub`] cuts them, as it orders them: empty parts dropped,
-/// longest first (a stable sort), and a part equal to the one before it dropped. Done once per
-/// target so a failure's scrub has fewer parts to try; the SDK orders what it is handed again, which
-/// leaves this order as it is. Every dropped part is wiped.
-#[must_use]
-pub fn cut_order(parts: Vec<String>) -> Parts {
-    let mut parts = Parts::new(parts);
-    #[expect(
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
         clippy::disallowed_methods,
-        reason = "config: the scrub parts are filtered once per target, at open or configure"
-    )]
-    parts.retain(|p| !p.is_empty());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the scrub parts are ordered once per target, at open or configure, stably as the SDK scrub orders them"
-    )]
-    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    parts.dedup_by(|removed, kept| {
-        if removed == kept {
-            zeroize::Zeroize::zeroize(removed);
-            true
-        } else {
-            false
-        }
-    });
-    parts
-}
-
-/// Whether `text` holds `part`. A failure's words are short, where finding `part`'s first byte
-/// (`str::find` of an ASCII char is a `memchr`) and comparing there costs less than setting up
-/// `str::contains`'s searcher for every part. A longer text, whose scan could take `text` times
-/// `part` steps, or a part that starts outside ASCII goes to `str::contains`.
-fn holds(text: &str, part: &str) -> bool {
-    const SHORT: usize = 256;
-    let Some(&first) = part.as_bytes().first() else {
-        return true;
-    };
-    if part.len() > text.len() {
-        return false;
-    }
-    if text.len() > SHORT || !first.is_ascii() {
-        return text.contains(part);
-    }
-    let last = text.len() - part.len();
-    let mut from = 0;
-    // `from` is always just past an ASCII byte (or 0), so a char boundary.
-    while let Some(found) = text[from..].find(char::from(first)) {
-        let at = from + found;
-        if at > last {
-            return false;
-        }
-        if &text.as_bytes()[at..at + part.len()] == part.as_bytes() {
-            return true;
-        }
-        from = at + 1;
-    }
-    false
-}
-
-/// `text` (the host's words, which may quote the target) with every one of `parts`
-/// ([`secret_parts`] in [`cut_order`], computed once per target) replaced by `***`
-/// ([`sdk_url::scrub`], unquoted).
-///
-/// Only the parts that can be cut are handed over (copied, so the SDK wipes them): one `text`
-/// holds, or one holding a `*`, which an earlier cut's `***` may complete. Any other part matches
-/// at no step of the SDK's cuts (a cut joins what was around it with `***`, so a match a cut makes
-/// spans a `*`), so leaving it out leaves every cut as it was, with one exception the loop keeps:
-/// the SDK drops a part equal to the one before it, so two equal parts that only a left-out part
-/// kept apart (in `parts` they are not adjacent) are kept apart by that part, which is as long as
-/// they are (the order is by length) and cuts nothing. A failure then copies a few parts rather
-/// than all of them. That reasoning needs `parts` in [`cut_order`] (what a [`crate::door::Live`]
-/// holds); `parts` in any other order are all handed over, as written.
-#[must_use]
-pub fn scrub(text: &str, parts: &[String]) -> String {
-    let in_cut_order = parts
-        .windows(2)
-        .all(|w| !w[1].is_empty() && w[0].len() >= w[1].len() && w[0] != w[1]);
-    if !in_cut_order || parts.first().is_some_and(String::is_empty) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the SDK scrub consumes its list, copied once per failed exchange text"
-        )]
-        let list = parts.to_vec();
-        return sdk_url::scrub(text, list, false);
-    }
-    // busbar:expect(bp::fresh_buffer, reason = "error: the parts a failure text can be cut by, gathered once per failed exchange text for the SDK scrub to consume")
-    let mut cuttable: Vec<String> = Vec::new();
-    let mut left_out: Option<&String> = None;
-    for part in parts {
-        if !part.is_empty() && (part.contains('*') || holds(text, part)) {
-            if let Some(between) = left_out.filter(|_| cuttable.last() == Some(part)) {
-                cuttable.push(between.clone());
-            }
-            cuttable.push(part.clone());
-            left_out = None;
-        } else {
-            left_out = Some(part);
-        }
-    }
-    sdk_url::scrub(text, cuttable, false)
-}
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+mod scrub;
+pub use scrub::scrub;
 
 #[cfg(test)]
 #[path = "../tests/net_guard_tests.rs"]

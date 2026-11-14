@@ -3,10 +3,14 @@
 
 //! The reply rules: the status rule, the body cap, the nesting-depth guard and the length-only
 //! parse error, and what a failure MEANS per op. The framed http exchange hands back its status,
-//! reason phrase and body; [`interpret`] is what the plugin makes of them.
+//! reason phrase and body; [`interpret`] is what the plugin makes of them. The failure text itself
+//! is worded in the cold sibling ([`crate::cold`]).
 
 use crate::config::Json;
-use crate::{ALIAS, FORWARD_FAILED, NOTIFY_DROPPED};
+use crate::{FORWARD_FAILED, NOTIFY_DROPPED};
+
+pub use crate::cold::{cap_exceeded, error_status, non_success_status};
+pub(crate) use crate::cold::{not_a_status, redirect_not_followed, request_failed_with};
 
 /// Read an SDK response while retaining its raw body, reason and fields in wiping custody.
 pub fn read_response<T>(
@@ -29,30 +33,7 @@ pub const MAX_REPLY_DEPTH: usize = busbar_contract::spans::MAX_JSON_DEPTH;
 pub(crate) const REQUEST_FAILED: &str =
     concat!(alias_lit!(), ": request failed: error sending request");
 
-/// [`REQUEST_FAILED`] with the host's `cause` after it, written once.
-#[must_use]
-pub(crate) fn request_failed_with(cause: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a failed exchange, built once per failed op"
-    )]
-    let text = format!("{REQUEST_FAILED}: {cause}");
-    text
-}
-
-/// The failure for a body past [`MAX_REPLY_BYTES`].
-#[must_use]
-pub fn cap_exceeded() -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of an oversize reply, copied once from its fixed text"
-    )]
-    let text = CAP_EXCEEDED.to_owned();
-    text
-}
-
-/// The oversize-reply failure text, fixed; [`MAX_REPLY_BYTES`] is written out and pinned below.
-const CAP_EXCEEDED: &str = concat!(alias_lit!(), ": response exceeded 65536 byte cap");
+// The oversize-reply failure text names MAX_REPLY_BYTES written out.
 const _: () = assert!(MAX_REPLY_BYTES == 65536);
 
 /// The longest remote reason phrase a failure text shows, in characters.
@@ -62,7 +43,7 @@ pub const MAX_PHRASE_CHARS: usize = 128;
 /// (marked with `\u{2026}`) and `Debug`-escaped, so a hostile target cannot flood the log, forge a line
 /// or send terminal control bytes. An apostrophe stays as is (the 1.5.5 client showed it so).
 /// Written straight into the failure text, with no intermediate string.
-struct LoggablePhrase<'a>(&'a str);
+pub(crate) struct LoggablePhrase<'a>(pub(crate) &'a str);
 
 impl std::fmt::Display for LoggablePhrase<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,93 +64,18 @@ impl std::fmt::Display for LoggablePhrase<'_> {
     }
 }
 
-/// The failure for an error status (4xx/5xx), worded without the URL. `phrase` is the reason phrase
-/// the server actually sent (the exchange's response head: the wire phrase on HTTP/1.1); when it is
-/// absent or empty (h2 has none) the canonical phrase stands.
-#[must_use]
-pub fn error_status(code: u16, phrase: Option<&str>) -> String {
-    let (class, status) = match http::StatusCode::from_u16(code) {
-        Ok(c) if c.is_client_error() => ("client", c),
-        Ok(c) => ("server", c),
-        Err(_) => ("server", http::StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    use std::fmt::Write as _;
-    let phrase = phrase.filter(|p| !p.is_empty());
-    // The words around the status, and the phrase as sent (escaping may grow it).
-    // busbar:expect(bp::fresh_buffer, reason = "error: the failure text of an error status, written once per failed op into one allocation")
-    let mut out = String::with_capacity(
-        ALIAS.len() + 80 + phrase.map_or(32, |p| p.len().min(MAX_PHRASE_CHARS * 4) + 8),
-    );
-    let _ = write!(
-        out,
-        "{ALIAS}: target returned an error status: HTTP status {class} error ("
-    );
-    let _ = match phrase {
-        Some(p) => write!(out, "{} {})", status.as_u16(), LoggablePhrase(p)),
-        None => write!(out, "{status})"),
-    };
-    out
-}
-
 /// Whether `status` fits the three-digit HTTP status field. This is a syntax check, not a success
 /// predicate. The exchange reports a code that fits no `u16` as `0`.
 fn is_status_code(status: u16) -> bool {
     (100..1000).contains(&status)
 }
 
-/// The failure for a reply whose status is no three-digit HTTP status code.
-#[must_use]
-pub fn not_a_status(code: u16) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a status that is no status, built once per failed op"
-    )]
-    let text = format!("{ALIAS}: target answered no valid HTTP status (got {code})");
-    text
-}
-
-/// The failure for a final response outside the operation's accepted status classes.
-#[must_use]
-pub fn non_success_status(code: u16) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a non-success status, built once per failed op"
-    )]
-    let text = format!("{ALIAS}: target answered a non-success HTTP status ({code})");
-    text
-}
-
-/// The failure for a redirect (3xx), which is never followed.
-#[must_use]
-pub fn redirect_not_followed(code: u16) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a redirect, built once per failed op"
-    )]
-    let text =
-        format!("{ALIAS}: target answered a redirect that was not followed (HTTP status {code})");
-    text
-}
-
 /// Parse a reply body into a `Json`, rejecting a pathologically nested body BEFORE building the value.
 pub fn parse_reply(bytes: &[u8]) -> Result<Json, String> {
     if exceeds_max_depth(bytes, MAX_REPLY_DEPTH) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure text of an over-deep reply, built once per failed op"
-        )]
-        return Err(format!(
-            "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
-            bytes.len()
-        ));
+        return Err(crate::cold::too_deep(bytes.len()));
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of an unparsable reply, built once per failed op"
-    )]
-    let parsed: Result<Json, String> = serde_json::from_slice(bytes)
-        .map_err(|_| format!("{ALIAS}: invalid JSON reply ({} bytes)", bytes.len()));
-    parsed
+    serde_json::from_slice(bytes).map_err(|_| crate::cold::invalid_json(bytes.len()))
 }
 
 /// The nesting-depth scanner is busbar's own (one copy, so a core fix or a changed floor reaches this
@@ -206,11 +112,7 @@ pub fn interpret(status: u16, phrase: Option<&str>, body: &[u8]) -> Result<Json,
         return Err(cap_exceeded());
     }
     if body.is_empty() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure text of an empty reply, built once per failed op"
-        )]
-        return Err(format!("{ALIAS}: empty reply (HTTP status {status})"));
+        return Err(crate::cold::empty_reply(status));
     }
     parse_reply(body)
 }
