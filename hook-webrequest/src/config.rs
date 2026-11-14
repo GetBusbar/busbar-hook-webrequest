@@ -103,7 +103,10 @@ impl<'de> Deserialize<'de> for Config {
                         }
                         _ => {
                             map.next_value::<serde::de::IgnoredAny>()?;
-                            cfg.diagnostics.unknown.push(std::mem::take(&mut *key));
+                            busbar_contract::secure::push(
+                                &mut cfg.diagnostics.unknown,
+                                std::mem::take(&mut *key),
+                            );
                         }
                     }
                 }
