@@ -12,7 +12,7 @@
 
 pub use busbar_hook_webrequest::{door, MACRO_DOOR};
 
-/// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol
-/// is the one export, and needs no `unsafe_code` allowance.
+// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[unsafe(no_mangle)]` symbol
+// is the one export, and needs no `unsafe_code` allowance.
 #[cfg(feature = "dropped-in")]
 busbar_contract::export_door!(busbar_hook_webrequest::door);
