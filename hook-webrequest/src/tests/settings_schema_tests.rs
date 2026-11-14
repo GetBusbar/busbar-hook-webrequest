@@ -62,7 +62,7 @@ fn settings_schema_matches_lifecycle() {
             false,
         ),
     ] {
-        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        let value = settings_profile::instance(text.as_bytes()).unwrap();
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
         assert_eq!(
             config::open(text.as_bytes()).is_ok(),
@@ -129,7 +129,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
             (format!("{integer}E+0"), false),
         ] {
             let text = template.replace("TOKEN", &token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
             assert!(
                 standard.is_valid(&value),
                 "standard mathematical integer: {text}"
@@ -153,7 +153,7 @@ fn settings_schema_integer_tokens_match_native_parser() {
             "18446744073709551616",
         ] {
             let text = template.replace("TOKEN", token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let value = settings_profile::instance(text.as_bytes()).unwrap();
             assert_eq!(
                 profile.is_valid(&value),
                 config::open(text.as_bytes()).is_ok(),
