@@ -27,8 +27,15 @@ pub const MAX_REPLY_DEPTH: usize = busbar_contract::spans::MAX_JSON_DEPTH;
 /// The transport failure text: connect, send, timeout and a malformed head all read as this, with the
 /// URL removed so a `?token=` never reaches the engine's log.
 #[must_use]
+#[cfg(test)]
 pub fn request_failed() -> String {
     format!("{ALIAS}: request failed: error sending request")
+}
+
+/// [`request_failed`] with the host's `cause` after it, written once.
+#[must_use]
+pub fn request_failed_with(cause: &str) -> String {
+    format!("{ALIAS}: request failed: error sending request: {cause}")
 }
 
 /// The failure for a body past [`MAX_REPLY_BYTES`].
@@ -43,20 +50,26 @@ pub const MAX_PHRASE_CHARS: usize = 128;
 /// The remote's reason phrase as a log line may carry it: cut to [`MAX_PHRASE_CHARS`] characters
 /// (marked with `\u{2026}`) and `Debug`-escaped, so a hostile target cannot flood the log, forge a line
 /// or send terminal control bytes. An apostrophe stays as is (the 1.5.5 client showed it so).
-fn loggable_phrase(phrase: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in phrase.chars().enumerate() {
-        if i >= MAX_PHRASE_CHARS {
-            out.push('\u{2026}');
-            break;
+/// Written straight into the failure text, with no intermediate string.
+struct LoggablePhrase<'a>(&'a str);
+
+impl std::fmt::Display for LoggablePhrase<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        for (i, c) in self.0.chars().enumerate() {
+            if i >= MAX_PHRASE_CHARS {
+                return f.write_char('\u{2026}');
+            }
+            if c == '\'' {
+                f.write_char(c)?;
+            } else {
+                for e in c.escape_debug() {
+                    f.write_char(e)?;
+                }
+            }
         }
-        if c == '\'' {
-            out.push(c);
-        } else {
-            out.extend(c.escape_debug());
-        }
+        Ok(())
     }
-    out
 }
 
 /// The failure for an error status (4xx/5xx), worded without the URL. `phrase` is the reason phrase
@@ -69,11 +82,21 @@ pub fn error_status(code: u16, phrase: Option<&str>) -> String {
         Ok(c) => ("server", c),
         Err(_) => ("server", http::StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let shown = match phrase.filter(|p| !p.is_empty()) {
-        Some(p) => format!("{} {}", status.as_u16(), loggable_phrase(p)),
-        None => status.to_string(),
+    use std::fmt::Write as _;
+    let phrase = phrase.filter(|p| !p.is_empty());
+    // The words around the status, and the phrase as sent (escaping may grow it).
+    let mut out = String::with_capacity(
+        ALIAS.len() + 80 + phrase.map_or(32, |p| p.len().min(MAX_PHRASE_CHARS * 4) + 8),
+    );
+    let _ = write!(
+        out,
+        "{ALIAS}: target returned an error status: HTTP status {class} error ("
+    );
+    let _ = match phrase {
+        Some(p) => write!(out, "{} {})", status.as_u16(), LoggablePhrase(p)),
+        None => write!(out, "{status})"),
     };
-    format!("{ALIAS}: target returned an error status: HTTP status {class} error ({shown})")
+    out
 }
 
 /// Whether `status` fits the three-digit HTTP status field. This is a syntax check, not a success
