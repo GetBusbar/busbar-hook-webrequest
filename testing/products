@@ -1,0 +1,2 @@
+# Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
+busbar-hook-ranking d2529c82b0e46a6960caa30b7fd2e3c0462c8408 busbar-hook-ranking-plugin
