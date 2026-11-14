@@ -303,7 +303,7 @@ pub(crate) fn status_phrase(live: &Live, phrase: Option<&str>) -> Option<String>
 /// credential-bearing part of the target (userinfo, path, query) cut from it, since the host's
 /// words may quote the URL.
 pub(crate) fn transport_failure(live: &Live, failure: &ConnFailure) -> String {
-    let raw = Text::new(crate::cold::rendered(failure));
+    let raw = Text::from(crate::cold::rendered(failure));
     #[cfg(all(test, target_os = "linux"))]
     crate::owner_custody_tests::observe(raw.as_bytes());
     let cause = crate::net_guard::scrub(&raw, &live.secrets);

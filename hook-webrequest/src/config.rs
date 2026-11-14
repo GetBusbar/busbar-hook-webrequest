@@ -51,7 +51,7 @@ fn unknown_warning(key: &str) -> String {
 /// This does not change the upstream serde_json scratch-buffer wiping deferral.
 #[derive(Default)]
 pub(crate) struct Diagnostics {
-    unknown: zeroize::Zeroizing<Vec<String>>,
+    unknown: Vec<Text>,
     timeout_ms: Option<u64>,
 }
 
@@ -87,10 +87,11 @@ impl<'de> Deserialize<'de> for Config {
                 let mut cfg = Config::default();
                 let (mut url_seen, mut timeout_seen) = (false, false);
                 while let Some(key) = map.next_key::<String>()? {
-                    let mut key = Text::new(key);
+                    let key = Text::from(key);
+                    let mut unknown = false;
                     match key.as_str() {
                         "url" if !url_seen => {
-                            cfg.url = Text::new(map.next_value()?);
+                            cfg.url = Text::from(map.next_value::<String>()?);
                             url_seen = true;
                         }
                         "timeout_ms" if !timeout_seen => {
@@ -103,22 +104,18 @@ impl<'de> Deserialize<'de> for Config {
                         }
                         _ => {
                             map.next_value::<serde::de::IgnoredAny>()?;
-                            busbar_contract::secure::push(
-                                &mut cfg.diagnostics.unknown,
-                                std::mem::take(&mut *key),
-                            );
+                            unknown = true;
                         }
                     }
-                }
-                cfg.diagnostics.unknown.sort();
-                cfg.diagnostics.unknown.dedup_by(|a, b| {
-                    if a == b {
-                        zeroize::Zeroize::zeroize(a);
-                        true
-                    } else {
-                        false
+                    if unknown {
+                        cfg.diagnostics.unknown.push(key);
                     }
-                });
+                }
+                cfg.diagnostics
+                    .unknown
+                    .sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                // A dropped duplicate is a SecureString: it wipes as it drops.
+                cfg.diagnostics.unknown.dedup_by(|a, b| a == b);
                 Ok(cfg)
             }
         }
@@ -273,7 +270,7 @@ pub fn configure(
                 .ok_or_else(|| nack("settings.url is present but not a string"))?;
             Some((
                 ParsedUrl::new(net_guard::refuse_target_url(raw).map_err(|reason| nack(&reason))?),
-                Text::new(raw.to_string()),
+                Text::from(raw),
             ))
         }
     };
@@ -291,13 +288,13 @@ pub fn configure(
         return Ok(None);
     }
     let mut next = live.clone();
-    if let Some((parsed, mut text)) = new_url {
+    if let Some((parsed, text)) = new_url {
         crate::owners::wipe_url(&mut next.url);
         next.url = parsed.into_url();
         drop(busbar_contract::abi::sdk::cred::Held::new(std::mem::take(
             &mut next.url_text,
         )));
-        next.url_text = std::mem::take(&mut *text);
+        next.url_text = text.into_string();
     }
     if let Some(timeout) = new_timeout {
         next.timeout = timeout;

@@ -17,8 +17,7 @@ pub fn read_response<T>(
     response: busbar_contract::abi::sdk::exchange::ExchangeResponse,
     read: impl FnOnce(&busbar_contract::abi::sdk::exchange::ExchangeResponse) -> T,
 ) -> T {
-    let response = crate::wiping::wiping(response);
-    read(&response)
+    crate::wiping::read_wiped(response, read)
 }
 
 /// Maximum reply body accepted from the target, in bytes: the reply is a small ranking/verdict object, so

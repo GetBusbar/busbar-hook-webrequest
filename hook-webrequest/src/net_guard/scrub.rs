@@ -52,31 +52,40 @@ fn holds(text: &str, part: &str) -> bool {
 /// than all of them. That reasoning needs `parts` in [`super::cut_order`] (what a
 /// [`crate::door::Live`] holds); `parts` in any other order are all handed over, as written.
 #[must_use]
-pub fn scrub(text: &str, parts: &[String]) -> String {
-    let in_cut_order = parts
-        .windows(2)
-        .all(|w| !w[1].is_empty() && w[0].len() >= w[1].len() && w[0] != w[1]);
-    if !in_cut_order || parts.first().is_some_and(String::is_empty) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the SDK scrub consumes its list, copied once per failed exchange text"
-        )]
-        let list = parts.to_vec();
-        return sdk_url::scrub(text, list, false);
+pub fn scrub<P: AsRef<str> + PartialEq>(text: &str, parts: &[P]) -> String {
+    let in_cut_order = parts.windows(2).all(|w| {
+        let (longer, next) = (w[0].as_ref(), w[1].as_ref());
+        !next.is_empty() && longer.len() >= next.len() && w[0] != w[1]
+    });
+    if !in_cut_order || parts.first().is_some_and(|p| p.as_ref().is_empty()) {
+        // The SDK scrub consumes its list: every part, copied once per failed exchange text.
+        return sdk_url::scrub(
+            text,
+            parts.iter().map(|p| String::from(p.as_ref())).collect(),
+            false,
+        );
     }
-    // busbar:expect(bp::fresh_buffer, reason = "error: the parts a failure text can be cut by, gathered once per failed exchange text for the SDK scrub to consume")
-    let mut cuttable: Vec<String> = Vec::new();
-    let mut left_out: Option<&String> = None;
-    for part in parts {
-        if !part.is_empty() && (part.contains('*') || holds(text, part)) {
-            if let Some(between) = left_out.filter(|_| cuttable.last() == Some(part)) {
-                cuttable.push(between.clone());
-            }
-            cuttable.push(part.clone());
-            left_out = None;
-        } else {
-            left_out = Some(part);
-        }
-    }
-    sdk_url::scrub(text, cuttable, false)
+    // The parts this text can be cut by, gathered lazily into the list the SDK scrub consumes.
+    let mut left_out: Option<&P> = None;
+    let mut last_cut: Option<&P> = None;
+    sdk_url::scrub(
+        text,
+        parts
+            .iter()
+            .flat_map(|part| {
+                let p = part.as_ref();
+                if !p.is_empty() && (p.contains('*') || holds(text, p)) {
+                    let between = left_out.take().filter(|_| last_cut == Some(part));
+                    last_cut = Some(part);
+                    [between, Some(part)]
+                } else {
+                    left_out = Some(part);
+                    [None, None]
+                }
+            })
+            .flatten()
+            .map(|p| String::from(p.as_ref()))
+            .collect(),
+        false,
+    )
 }

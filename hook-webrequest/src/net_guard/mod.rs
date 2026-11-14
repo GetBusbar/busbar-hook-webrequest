@@ -27,7 +27,7 @@
 //! the resolved-address check and the address pin (DNS rebinding) belong to the host's
 //! loopback-allowed egress class, which every connection this plugin opens goes through.
 
-use crate::owners::{ParsedUrl, Parts};
+use crate::owners::{ParsedUrl, Parts, Text};
 use crate::ALIAS;
 use busbar_contract::abi::sdk::url as sdk_url;
 use busbar_contract::net::{
@@ -335,11 +335,7 @@ fn display_url(url: &url::Url, cut_path: bool, cut_query: bool, cut_fragment: bo
 /// What [`scrub`] cuts (longest first, empty parts dropped).
 #[must_use]
 pub fn secret_parts(url: &url::Url) -> Vec<String> {
-    let mut parts = Parts::new(vec![
-        owned(url.as_str()),
-        mask_userinfo(url),
-        reportable_url(url),
-    ]);
+    let mut parts = vec![owned(url.as_str()), mask_userinfo(url), reportable_url(url)];
     if !matches!(url.path(), "" | "/") {
         parts.push(owned(url.path()));
 
@@ -373,7 +369,7 @@ pub fn secret_parts(url: &url::Url) -> Vec<String> {
         parts.extend(value.strip_prefix("Basic ").map(owned));
         parts.push(value);
     }
-    sdk_url::and_decoded(std::mem::take(&mut *parts))
+    sdk_url::and_decoded(parts)
 }
 
 /// An owned copy of one part of the target, for the scrub list.
@@ -387,17 +383,11 @@ fn owned(text: &str) -> String {
 /// leaves this order as it is. Every dropped part is wiped.
 #[must_use]
 pub fn cut_order(parts: Vec<String>) -> Parts {
-    let mut parts = Parts::new(parts);
+    let mut parts: Parts = parts.into_iter().map(Text::from).collect();
     parts.retain(|p| !p.is_empty());
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    parts.dedup_by(|removed, kept| {
-        if removed == kept {
-            zeroize::Zeroize::zeroize(removed);
-            true
-        } else {
-            false
-        }
-    });
+    // A dropped part is a SecureString: it wipes as it drops.
+    parts.dedup_by(|removed, kept| removed == kept);
     parts
 }
 
