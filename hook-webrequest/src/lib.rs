@@ -49,22 +49,8 @@ pub(crate) mod config;
     )
 )]
 pub(crate) mod door;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// The target-URL guard: config-time (open and configure) validation and the once-per-target scrub
+// list, outside the request-path marker; its per-failure scrub is the marked child `scrub`.
 pub(crate) mod net_guard;
 // busbar:request-path
 #[cfg_attr(
@@ -100,22 +86,8 @@ mod owners;
     )
 )]
 pub(crate) mod reply;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// The describe and status documents: admin reads and drift polls, never per op, so outside the
+// request-path marker.
 pub(crate) mod report;
 // busbar:request-path
 #[cfg_attr(
@@ -134,6 +106,10 @@ pub(crate) mod report;
     )
 )]
 pub(crate) mod wire;
+// The cold sibling of the marked modules (LR-157): failure text only.
+mod cold;
+// The per-target request template (open and configure), outside the marker.
+mod template;
 
 /// The package name a signed tarball of this plugin states (`manifest.name`).
 pub const NAME: &str = "busbar-hook-webrequest";

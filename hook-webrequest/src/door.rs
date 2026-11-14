@@ -174,12 +174,7 @@ impl Live {
     ) -> Result<(Request, Vec<SealedField>), String> {
         let mut request = self.request.clone();
         request.body = Vec::with_capacity(hint);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure text of an envelope that cannot be serialized, built once per failed op"
-        )]
-        payload(&mut request.body)
-            .map_err(|e| format!("{}: failed to serialize op envelope: {e}", crate::ALIAS))?;
+        payload(&mut request.body).map_err(|e| crate::cold::envelope_unserializable(&e))?;
         let sealed = match self.sealed.first() {
             Some((at, name, c)) => vec![(*at, name.clone(), c.field())],
             None => Vec::new(),
@@ -228,13 +223,9 @@ impl Forwarder {
         hint: impl FnOnce() -> usize,
         read: Reading,
     ) -> Poll<Result<Json, String>> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the failure text of an op that finds no live target, copied once per failed op"
-        )]
         let live = match self.entry_live(on) {
             Ok(live) => live,
-            Err(why) => return Poll::Ready(Err(why.to_owned())),
+            Err(why) => return Poll::Ready(Err(crate::cold::owned(why))),
         };
         on.set_timeout_ms(live.request.timeout_ms);
         let answer = on.exchange_sealed_bounded_with_head(
@@ -312,11 +303,7 @@ pub(crate) fn status_phrase(live: &Live, phrase: Option<&str>) -> Option<String>
 /// credential-bearing part of the target (userinfo, path, query) cut from it, since the host's
 /// words may quote the URL.
 pub(crate) fn transport_failure(live: &Live, failure: &ConnFailure) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the host's cause text of a failed exchange, rendered once per failed op and wiped on drop"
-    )]
-    let raw = Text::new(failure.to_string());
+    let raw = Text::new(crate::cold::rendered(failure));
     #[cfg(all(test, target_os = "linux"))]
     crate::owner_custody_tests::observe(raw.as_bytes());
     let cause = crate::net_guard::scrub(&raw, &live.secrets);
@@ -396,16 +383,12 @@ impl Hook for Forwarder {
         };
         let settings_version = if stale { applied.0 } else { version };
         let target = next.as_deref().unwrap_or(&current);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text of an exhausted checkpoint revision, copied once"
-        )]
         let checkpoint = if stale {
             Some(applied.1)
         } else {
             applied.1.checked_add(1)
         }
-        .ok_or_else(|| "configuration checkpoint revision exhausted".to_owned())
+        .ok_or_else(|| crate::cold::owned("configuration checkpoint revision exhausted"))
         .and_then(|revision| {
             ConfigureCheckpoint::new(
                 revision,
@@ -505,12 +488,9 @@ pub(crate) fn checkpoint_settings(target: &Target) -> Result<Vec<u8>, String> {
         }
         Err(_) => {
             drop(busbar_contract::abi::sdk::cred::Held::new(bytes));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal text of settings that cannot be encoded, copied once"
-            )]
-            let why = "cannot encode complete hook configuration".to_owned();
-            Err(why)
+            Err(crate::cold::owned(
+                "cannot encode complete hook configuration",
+            ))
         }
     }
 }
