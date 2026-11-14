@@ -33,36 +33,6 @@ pub const MAX_REPLY_DEPTH: usize = busbar_contract::spans::MAX_JSON_DEPTH;
 pub(crate) const REQUEST_FAILED: &str =
     concat!(alias_lit!(), ": request failed: error sending request");
 
-/// [`REQUEST_FAILED`] with the host's `cause` after it, written once.
-#[must_use]
-pub(crate) fn request_failed_with(cause: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a failed exchange, built once per failed op"
-    )]
-    let text = format!("{REQUEST_FAILED}: {cause}");
-    text
-}
-
-/// [`request_failed`] with the host's `cause` after it, written once.
-#[must_use]
-pub fn request_failed_with(cause: &str) -> String {
-    format!("{ALIAS}: request failed: error sending request: {cause}")
-}
-
-/// The failure for a body past [`MAX_REPLY_BYTES`].
-#[must_use]
-pub fn cap_exceeded() -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of an oversize reply, copied once from its fixed text"
-    )]
-    let text = CAP_EXCEEDED.to_owned();
-    text
-}
-
-/// The oversize-reply failure text, fixed; [`MAX_REPLY_BYTES`] is written out and pinned below.
-const CAP_EXCEEDED: &str = concat!(alias_lit!(), ": response exceeded 65536 byte cap");
 const _: () = assert!(MAX_REPLY_BYTES == 65536);
 
 /// The longest remote reason phrase a failure text shows, in characters.
