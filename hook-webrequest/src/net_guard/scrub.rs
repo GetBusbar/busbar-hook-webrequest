@@ -52,24 +52,25 @@ fn holds(text: &str, part: &str) -> bool {
 /// than all of them. That reasoning needs `parts` in [`super::cut_order`] (what a
 /// [`crate::door::Live`] holds); `parts` in any other order are all handed over, as written.
 #[must_use]
-pub fn scrub<P: AsRef<str> + PartialEq>(text: &str, parts: &[P]) -> String {
+pub fn scrub_into<P: AsRef<str> + PartialEq>(
+    text: &str,
+    parts: &[P],
+    mut list: Vec<String>,
+) -> String {
+    list.clear();
     let in_cut_order = parts.windows(2).all(|w| {
         let (longer, next) = (w[0].as_ref(), w[1].as_ref());
         !next.is_empty() && longer.len() >= next.len() && w[0] != w[1]
     });
     if !in_cut_order || parts.first().is_some_and(|p| p.as_ref().is_empty()) {
         // The SDK scrub consumes its list: every part, copied once per failed exchange text.
-        return sdk_url::scrub(
-            text,
-            parts.iter().map(|p| String::from(p.as_ref())).collect(),
-            false,
-        );
+        list.extend(parts.iter().map(|p| String::from(p.as_ref())));
+        return sdk_url::scrub(text, list, false);
     }
-    // The parts this text can be cut by, gathered lazily into the list the SDK scrub consumes.
+    // The parts this text can be cut by, gathered into the list the SDK scrub consumes.
     let mut left_out: Option<&P> = None;
     let mut last_cut: Option<&P> = None;
-    sdk_url::scrub(
-        text,
+    list.extend(
         parts
             .iter()
             .flat_map(|part| {
@@ -84,8 +85,7 @@ pub fn scrub<P: AsRef<str> + PartialEq>(text: &str, parts: &[P]) -> String {
                 }
             })
             .flatten()
-            .map(|p| String::from(p.as_ref()))
-            .collect(),
-        false,
-    )
+            .map(|p| String::from(p.as_ref())),
+    );
+    sdk_url::scrub(text, list, false)
 }
