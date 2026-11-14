@@ -31,13 +31,15 @@ pub(crate) const REQUEST_FAILED: &str =
 
 /// [`REQUEST_FAILED`] with the host's `cause` after it, written once.
 #[must_use]
-pub(crate) fn request_failed_with(cause: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the failure text of a failed exchange, built once per failed op"
-    )]
-    let text = format!("{REQUEST_FAILED}: {cause}");
-    text
+#[cfg(test)]
+pub fn request_failed() -> String {
+    format!("{ALIAS}: request failed: error sending request")
+}
+
+/// [`request_failed`] with the host's `cause` after it, written once.
+#[must_use]
+pub fn request_failed_with(cause: &str) -> String {
+    format!("{ALIAS}: request failed: error sending request: {cause}")
 }
 
 /// The failure for a body past [`MAX_REPLY_BYTES`].
@@ -96,7 +98,6 @@ pub fn error_status(code: u16, phrase: Option<&str>) -> String {
     use std::fmt::Write as _;
     let phrase = phrase.filter(|p| !p.is_empty());
     // The words around the status, and the phrase as sent (escaping may grow it).
-    // busbar:expect(bp::fresh_buffer, reason = "error: the failure text of an error status, written once per failed op into one allocation")
     let mut out = String::with_capacity(
         ALIAS.len() + 80 + phrase.map_or(32, |p| p.len().min(MAX_PHRASE_CHARS * 4) + 8),
     );

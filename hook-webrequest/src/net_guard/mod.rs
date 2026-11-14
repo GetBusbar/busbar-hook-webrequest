@@ -419,16 +419,6 @@ pub fn secret_parts(url: &url::Url) -> Vec<String> {
     sdk_url::and_decoded(std::mem::take(&mut *parts))
 }
 
-/// An owned copy of one part of the target, for the scrub list.
-fn owned(text: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: each scrub part is copied once per target, at open or configure"
-    )]
-    let copy = text.to_owned();
-    copy
-}
-
 /// `parts` in the order [`sdk_url::scrub`] cuts them, as it orders them: empty parts dropped,
 /// longest first (a stable sort), and a part equal to the one before it dropped. Done once per
 /// target so a failure's scrub has fewer parts to try; the SDK orders what it is handed again, which
@@ -436,15 +426,7 @@ fn owned(text: &str) -> String {
 #[must_use]
 pub fn cut_order(parts: Vec<String>) -> Parts {
     let mut parts = Parts::new(parts);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the scrub parts are filtered once per target, at open or configure"
-    )]
     parts.retain(|p| !p.is_empty());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: the scrub parts are ordered once per target, at open or configure, stably as the SDK scrub orders them"
-    )]
     parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
     parts.dedup_by(|removed, kept| {
         if removed == kept {
@@ -507,14 +489,8 @@ pub fn scrub(text: &str, parts: &[String]) -> String {
         .windows(2)
         .all(|w| !w[1].is_empty() && w[0].len() >= w[1].len() && w[0] != w[1]);
     if !in_cut_order || parts.first().is_some_and(String::is_empty) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the SDK scrub consumes its list, copied once per failed exchange text"
-        )]
-        let list = parts.to_vec();
-        return sdk_url::scrub(text, list, false);
+        return sdk_url::scrub(text, parts.to_vec(), false);
     }
-    // busbar:expect(bp::fresh_buffer, reason = "error: the parts a failure text can be cut by, gathered once per failed exchange text for the SDK scrub to consume")
     let mut cuttable: Vec<String> = Vec::new();
     let mut left_out: Option<&String> = None;
     for part in parts {
