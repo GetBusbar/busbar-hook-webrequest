@@ -470,6 +470,65 @@ fn holds(text: &str, part: &str) -> bool {
     false
 }
 
+/// `parts` in the order [`sdk_url::scrub`] cuts them, as it orders them: empty parts dropped,
+/// longest first (a stable sort), and a part equal to the one before it dropped. Done once per
+/// target so a failure's scrub has fewer parts to try; the SDK orders what it is handed again, which
+/// leaves this order as it is. Every dropped part is wiped.
+#[must_use]
+pub fn cut_order(parts: Vec<String>) -> Parts {
+    let mut parts = Parts::new(parts);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the scrub parts are filtered once per target, at open or configure"
+    )]
+    parts.retain(|p| !p.is_empty());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the scrub parts are ordered once per target, at open or configure, stably as the SDK scrub orders them"
+    )]
+    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts.dedup_by(|removed, kept| {
+        if removed == kept {
+            zeroize::Zeroize::zeroize(removed);
+            true
+        } else {
+            false
+        }
+    });
+    parts
+}
+
+/// Whether `text` holds `part`. A failure's words are short, where finding `part`'s first byte
+/// (`str::find` of an ASCII char is a `memchr`) and comparing there costs less than setting up
+/// `str::contains`'s searcher for every part. A longer text, whose scan could take `text` times
+/// `part` steps, or a part that starts outside ASCII goes to `str::contains`.
+fn holds(text: &str, part: &str) -> bool {
+    const SHORT: usize = 256;
+    let Some(&first) = part.as_bytes().first() else {
+        return true;
+    };
+    if part.len() > text.len() {
+        return false;
+    }
+    if text.len() > SHORT || !first.is_ascii() {
+        return text.contains(part);
+    }
+    let last = text.len() - part.len();
+    let mut from = 0;
+    // `from` is always just past an ASCII byte (or 0), so a char boundary.
+    while let Some(found) = text[from..].find(char::from(first)) {
+        let at = from + found;
+        if at > last {
+            return false;
+        }
+        if &text.as_bytes()[at..at + part.len()] == part.as_bytes() {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 /// `text` (the host's words, which may quote the target) with every one of `parts`
 /// ([`secret_parts`] in [`cut_order`], computed once per target) replaced by `***`
 /// ([`sdk_url::scrub`], unquoted).
@@ -489,8 +548,14 @@ pub fn scrub(text: &str, parts: &[String]) -> String {
         .windows(2)
         .all(|w| !w[1].is_empty() && w[0].len() >= w[1].len() && w[0] != w[1]);
     if !in_cut_order || parts.first().is_some_and(String::is_empty) {
-        return sdk_url::scrub(text, parts.to_vec(), false);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the SDK scrub consumes its list, copied once per failed exchange text"
+        )]
+        let list = parts.to_vec();
+        return sdk_url::scrub(text, list, false);
     }
+    // busbar:expect(bp::fresh_buffer, reason = "error: the parts a failure text can be cut by, gathered once per failed exchange text for the SDK scrub to consume")
     let mut cuttable: Vec<String> = Vec::new();
     let mut left_out: Option<&String> = None;
     for part in parts {

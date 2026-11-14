@@ -14,7 +14,7 @@ use busbar_contract::SignalBag;
 
 use crate::door::Live;
 use crate::net_guard::{cut_order, scrub, secret_parts};
-use crate::reply::{error_status, request_failed, request_failed_with, MAX_PHRASE_CHARS};
+use crate::reply::{error_status, request_failed_with, MAX_PHRASE_CHARS};
 use crate::wire::{escape_extra, projection_hint, tap_hint};
 
 fn signals() -> SignalBag {
@@ -305,7 +305,10 @@ fn error_status_text_is_unchanged() {
     for cause in ["", "connection refused", "a: b ***"] {
         assert_eq!(
             request_failed_with(cause),
-            format!("{}: {cause}", request_failed())
+            format!(
+                "{}: request failed: error sending request: {cause}",
+                crate::ALIAS
+            )
         );
     }
 }

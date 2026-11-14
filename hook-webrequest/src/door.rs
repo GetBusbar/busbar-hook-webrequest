@@ -165,22 +165,25 @@ impl Live {
     }
 
     /// The exchange's request carrying the op envelope `payload` writes, into a body sized at
-    /// `hint` ([`wire::projection_hint`]), and the sealed fields it carries beside it.
+    /// `hint` ([`wire::projection_hint`]), and the sealed fields it carries beside it (the template
+    /// frames at most the one `authorization`).
     pub(crate) fn envelope(
         &self,
         payload: impl FnOnce(&mut Vec<u8>) -> Result<(), serde_json::Error>,
         hint: usize,
     ) -> Result<(Request, Vec<SealedField>), String> {
-        let mut body = Vec::with_capacity(hint);
-        payload(&mut body)
-            .map_err(|e| format!("{}: failed to serialize op envelope: {e}", crate::ALIAS))?;
         let mut request = self.request.clone();
-        request.body = body;
-        let sealed = self
-            .sealed
-            .iter()
-            .map(|(at, name, c)| (*at, name.clone(), c.field()))
-            .collect();
+        request.body = Vec::with_capacity(hint);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the failure text of an envelope that cannot be serialized, built once per failed op"
+        )]
+        payload(&mut request.body)
+            .map_err(|e| format!("{}: failed to serialize op envelope: {e}", crate::ALIAS))?;
+        let sealed = match self.sealed.first() {
+            Some((at, name, c)) => vec![(*at, name.clone(), c.field())],
+            None => Vec::new(),
+        };
         Ok((request, sealed))
     }
 }
