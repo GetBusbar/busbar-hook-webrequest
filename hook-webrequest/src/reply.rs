@@ -119,7 +119,7 @@ fn is_status_code(status: u16) -> bool {
 
 /// The failure for a reply whose status is no three-digit HTTP status code.
 #[must_use]
-pub fn not_a_status(code: u16) -> String {
+pub(crate) fn not_a_status(code: u16) -> String {
     #[expect(
         clippy::disallowed_methods,
         reason = "error: the failure text of a status that is no status, built once per failed op"
@@ -141,7 +141,7 @@ pub fn non_success_status(code: u16) -> String {
 
 /// The failure for a redirect (3xx), which is never followed.
 #[must_use]
-pub fn redirect_not_followed(code: u16) -> String {
+pub(crate) fn redirect_not_followed(code: u16) -> String {
     #[expect(
         clippy::disallowed_methods,
         reason = "error: the failure text of a redirect, built once per failed op"
