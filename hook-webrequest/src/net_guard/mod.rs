@@ -34,6 +34,7 @@ use busbar_contract::net::{
     embedded_ipv4, ipv4_is_internal, ipv6_is_internal, is_alternate_ipv4_encoding, IpAddr,
     Ipv6Addr, METADATA_HOSTS,
 };
+use url::Host;
 
 /// IPv6 site-local `fec0::/10`. Deprecated by RFC 3879 but still routed on plenty of real networks,
 /// and NOT covered by the ULA or link-local masks (`0xfec0 & 0xfe00` is `0xfe00`, not `0xfc00`;
@@ -42,54 +43,43 @@ pub fn is_site_local_v6(addr: &Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xffc0) == 0xfec0
 }
 
-/// True iff `host` is an alternate (non-dotted-quad) IPv4 encoding that unambiguously denotes a
-/// loopback address in `127.0.0.0/8` (decimal `2130706433`, hex `0x7f000001`, octal `017700000001`,
-/// or a short-dotted `127.1` / `127.0.1`). Used to permit the loopback-sidecar exception while
-/// still blocking every OTHER alternate-encoded internal target. Conservative: anything it cannot
-/// positively confirm as loopback is treated as non-loopback (and therefore blocked).
-pub fn is_alternate_loopback_v4(host: &str) -> bool {
-    if !host.contains('.') {
-        if let Some(hex) = host.strip_prefix("0x").or_else(|| host.strip_prefix("0X")) {
-            return u32::from_str_radix(hex, 16)
-                .ok()
-                .is_some_and(|v| (v >> 24) == 127);
-        }
-        if let Some(oct) = host.strip_prefix('0').filter(|_| host.len() > 1) {
-            if let Ok(v) = u32::from_str_radix(oct, 8) {
-                return (v >> 24) == 127;
+/// The target URL's host as the guard judges it: an IP address `url` parsed (an `http(s)` host in
+/// any IPv4 spelling WHATWG reads: hex, octal, decimal, short-dotted; or a bracketed IPv6), or a
+/// name with one trailing FQDN-root `.` stripped. `None` for a hostless URL. A name that is a plain
+/// IP literal (an opaque host, outside `http(s)`) is judged as that address.
+enum TargetHost<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+fn target_host(url: &url::Url) -> Option<TargetHost<'_>> {
+    Some(match url.host()? {
+        Host::Ipv4(v4) => TargetHost::Ip(IpAddr::V4(v4)),
+        Host::Ipv6(v6) => TargetHost::Ip(IpAddr::V6(v6)),
+        Host::Domain(name) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            match name.parse::<IpAddr>() {
+                Ok(ip) => TargetHost::Ip(ip),
+                Err(_) => TargetHost::Name(name),
             }
         }
-        if let Ok(v) = host.parse::<u32>() {
-            return (v >> 24) == 127;
-        }
-        return false;
-    }
-    if host.split('.').count() >= 4 {
-        return false;
-    }
-    let Some(first) = host.split('.').next().and_then(|p| p.parse::<u32>().ok()) else {
-        return false;
-    };
-    first == 127 && host.split('.').all(|p| p.parse::<u32>().is_ok())
+    })
 }
 
 /// True iff the target URL's host is the loopback/localhost target the forwarder MAY reach — the exact
 /// carve-out `host_is_blocked` leaves un-blocked (parity with the old webhook policy, which allowed a
-/// loopback sidecar). Used to gate the plaintext-`http://` allowance to loopback only.
+/// loopback sidecar). Used to gate the plaintext-`http://` allowance to loopback only. A name that
+/// spells an alternate IPv4 (only possible as an opaque, non-`http(s)` host) is never loopback.
 pub fn host_is_loopback(url: &url::Url) -> bool {
-    let Some(host) = host_of(url) else {
-        return false;
-    };
-    if is_alternate_ipv4_encoding(host) {
-        return is_alternate_loopback_v4(host);
-    }
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip_is_loopback(&ip),
-        Err(_) => {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .rsplit_once('.')
-                    .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+    match target_host(url) {
+        None => false,
+        Some(TargetHost::Ip(ip)) => ip_is_loopback(&ip),
+        Some(TargetHost::Name(name)) => {
+            !is_alternate_ipv4_encoding(name)
+                && (name.eq_ignore_ascii_case("localhost")
+                    || name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost")))
         }
     }
 }
@@ -114,19 +104,13 @@ fn ip_is_loopback(ip: &IpAddr) -> bool {
 /// an internal address is refused by the host's loopback-allowed egress class when the connection is
 /// opened, which also pins the approved addresses.
 pub fn host_is_blocked(url: &url::Url) -> bool {
-    let Some(host) = host_of(url) else {
-        return true;
-    };
-    if METADATA_HOSTS.iter().any(|m| host.eq_ignore_ascii_case(m)) {
-        return true;
-    }
-    if is_alternate_ipv4_encoding(host) {
-        return !is_alternate_loopback_v4(host);
-    }
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip_is_internal(&ip),
-
-        Err(_) => false,
+    match target_host(url) {
+        None => true,
+        Some(TargetHost::Ip(ip)) => ip_is_internal(&ip),
+        Some(TargetHost::Name(name)) => {
+            METADATA_HOSTS.iter().any(|m| name.eq_ignore_ascii_case(m))
+                || is_alternate_ipv4_encoding(name)
+        }
     }
 }
 
@@ -145,16 +129,6 @@ fn ip_is_internal(ip: &IpAddr) -> bool {
             ipv6_is_internal(v6) || is_site_local_v6(v6)
         }
     }
-}
-
-/// The URL's host with the IPv6 `[...]` brackets and a single trailing FQDN-root `.` stripped, so the
-/// predicates see the same canonical form the OTLP/webhook guard did. `None` for a hostless URL.
-fn host_of(url: &url::Url) -> Option<&str> {
-    let host = url.host_str()?;
-    let host = host.strip_prefix('[').unwrap_or(host);
-    let host = host.strip_suffix(']').unwrap_or(host);
-    let host = host.strip_suffix('.').unwrap_or(host);
-    Some(host)
 }
 
 /// Case-insensitive equality of a URL's scheme to `want` (an ASCII-lowercase literal).
