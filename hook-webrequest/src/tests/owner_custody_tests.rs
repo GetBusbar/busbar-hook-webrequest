@@ -10,7 +10,6 @@ use crate::door::{read_head, transport_failure, Live};
 type ReplyReader = fn(u16, Option<&str>, &[u8]) -> Result<serde_json::Value, String>;
 
 #[path = "support/custody.rs"]
-#[allow(dead_code)]
 pub(super) mod custody;
 
 #[global_allocator]
