@@ -143,7 +143,7 @@ impl Live {
         let (mut plain, mut sealed) = (Vec::new(), Vec::new());
         for (name, value) in std::mem::take(&mut request.fields) {
             if name.eq_ignore_ascii_case(b"authorization") {
-                let cred = Cred::captured(zeroize::Zeroizing::new(value))
+                let cred = Cred::captured(crate::wiping::captured_bytes(value))
                     .require_secure_if(target.url.scheme() == "https");
                 sealed.push((plain.len(), name, cred));
             } else {

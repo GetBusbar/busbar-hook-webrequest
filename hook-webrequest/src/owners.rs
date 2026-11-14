@@ -8,8 +8,7 @@ use busbar_contract::abi::sdk::cred::Held;
 
 // Readable transient text and URL fragments use the standard wiping owner. SDK Held remains
 // opaque and is reserved for material that must not be read back by plugin code.
-pub(crate) type Text = zeroize::Zeroizing<String>;
-pub(crate) type Parts = zeroize::Zeroizing<Vec<String>>;
+pub(crate) use crate::wiping::{Parts, Text};
 
 pub(crate) struct ParsedUrl(Option<url::Url>);
 

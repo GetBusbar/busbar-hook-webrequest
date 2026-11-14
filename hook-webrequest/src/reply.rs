@@ -17,7 +17,7 @@ pub fn read_response<T>(
     response: busbar_contract::abi::sdk::exchange::ExchangeResponse,
     read: impl FnOnce(&busbar_contract::abi::sdk::exchange::ExchangeResponse) -> T,
 ) -> T {
-    let response = zeroize::Zeroizing::new(response);
+    let response = crate::wiping::wiping(response);
     read(&response)
 }
 

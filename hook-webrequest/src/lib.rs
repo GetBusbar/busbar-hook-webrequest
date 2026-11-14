@@ -69,6 +69,7 @@ pub(crate) mod net_guard;
     )
 )]
 mod owners;
+mod wiping;
 // busbar:request-path
 #[cfg_attr(
     not(test),
