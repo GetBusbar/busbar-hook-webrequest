@@ -13,11 +13,19 @@ pub(crate) type Text = SecureString;
 /// Transient readable URL fragments, each wiped on drop.
 pub(crate) type Parts = Vec<SecureString>;
 
-/// `read` over `value`, then `value` wiped.
-pub(crate) fn read_wiped<R: zeroize::Zeroize, T>(mut value: R, read: impl FnOnce(&R) -> T) -> T {
-    let out = read(&value);
-    zeroize::Zeroize::zeroize(&mut value);
-    out
+/// Owns a value and wipes it when dropped, on return and on unwind alike.
+struct WipeOnDrop<R: zeroize::Zeroize>(R);
+
+impl<R: zeroize::Zeroize> Drop for WipeOnDrop<R> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// `read` over `value`, then `value` wiped (also when `read` unwinds).
+pub(crate) fn read_wiped<R: zeroize::Zeroize, T>(value: R, read: impl FnOnce(&R) -> T) -> T {
+    let owned = WipeOnDrop(value);
+    read(&owned.0)
 }
 
 /// `value` as an owned wiping bytes owner for the SDK's captured credential.

@@ -738,11 +738,32 @@ fn script(arm: &Arm) -> Vec<String> {
     let settings = format!(r#"{{"url": "{URL}", "timeout_ms": 2000}}"#);
     b.open(&settings).expect("the forwarder opens");
 
+    let forwarded_before = b.upstream.sent.lock().unwrap().len();
     let d = b.describe();
+    assert_eq!(d["schema"]["type"], json!("object"));
     assert_eq!(d["schema"]["required"], json!(["url"]));
+    assert!(
+        d["schema"]["properties"]["timeout_ms"].is_object(),
+        "the schema describes timeout_ms: {d}"
+    );
     let s = b.status();
+    assert_eq!(s["status"]["metrics"], json!([]));
     assert_eq!(s["status"]["settings"]["target_host"], json!("127.0.0.1"));
     assert_eq!(s["status"]["settings"]["timeout_ms"], json!(2000));
+    assert_eq!(
+        b.upstream.sent.lock().unwrap().len(),
+        forwarded_before,
+        "management reads are local product state, not forwarded HTTP"
+    );
+    let facts = rendering::read(&stated()).expect("the rendering reads");
+    assert!(
+        facts
+            .reference_fields()
+            .expect("the reference fields read")
+            .iter()
+            .any(|field| field == "url"),
+        "the actual webrequest product must declare its reference-aware url"
+    );
     t.push(format!("status {s}"));
 
     let frame = decide_frame();

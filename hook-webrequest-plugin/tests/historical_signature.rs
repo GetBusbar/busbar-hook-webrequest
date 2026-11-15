@@ -5,10 +5,9 @@
 //! signatures for admission mechanics; this test pins historical product compatibility.
 
 use busbar_plugin_loader::sign::{
-    canonical_manifest_bytes, evaluate, public_key_from_hex, Manifest, RejectKind, TrustInput,
-    TrustPolicy, VerifyingKey, RETIRED_RELEASE_KEYS,
+    canonical_manifest_bytes, evaluate, public_key_from_hex, Manifest, RejectKind, Signature,
+    TrustInput, TrustPolicy, VerifyingKey, RETIRED_RELEASE_KEYS,
 };
-use ed25519_dalek::Signature;
 use std::collections::BTreeMap;
 
 const RELEASE_PUBKEY_1_5: &str = "b18395a332803151b9cd40a71489a86a96d8bea3ee6a37a45f59dec197bacba7";
