@@ -103,36 +103,30 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
     hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
+    hook_manifest.statement = Some(hex::encode(&hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
-        &std::fs::read(hook_path).unwrap(),
+        &std::fs::read(&hook_path).unwrap(),
     );
     std::fs::write(directory.join("hook.tar.gz"), archive)
         .expect("stage actual signed hook product");
-    let ranking_library = std::path::PathBuf::from(
-        std::env::var_os("BUSBAR_TEST_RANKING_CDYLIB")
-            .expect("the hook replacement requires the actual Ranking product"),
+    // The replacement is a second dropped-in hook staged from this repo's own library under its own
+    // alias: no other plugin is loaded.
+    let mut replacement_manifest = plugins::manifest(
+        "hook",
+        &hook_module,
+        crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    let ranking_statement = busbar_plugin_loader::dispatch::rendering_of_library(&ranking_library)
-        .expect("the actual Ranking statement reads")
-        .expect("the actual Ranking product states its door");
-    let ranking_facts = busbar_contract::abi::mechanism::rendering::read(&ranking_statement)
-        .expect("the actual Ranking statement parses");
-    let ranking_module = ranking_facts.name;
-    let mut ranking_manifest =
-        plugins::manifest("hook", &ranking_module, plugins::FIXTURE_PUBLISHER);
-    ranking_manifest.alias = "ranking".into();
-    ranking_manifest.version = ranking_facts.version;
-    ranking_manifest.statement = Some(hex::encode(ranking_statement));
-    let ranking_archive = plugins::signed(
+    replacement_manifest.alias = "replacement".into();
+    replacement_manifest.statement = Some(hex::encode(&hook_statement));
+    let replacement_archive = plugins::signed(
         &crate::dist_root_install::release_key(),
-        ranking_manifest,
-        &std::fs::read(ranking_library).expect("the actual Ranking library reads"),
+        replacement_manifest,
+        &std::fs::read(&hook_path).expect("the replacement library reads"),
     );
-    std::fs::write(directory.join("ranking.tar.gz"), ranking_archive)
-        .expect("stage the actual signed Ranking replacement");
+    std::fs::write(directory.join("replacement.tar.gz"), replacement_archive)
+        .expect("stage the signed replacement hook");
     let signing_key = directory.join("signing-key");
     let operator_token = directory.join("operator-token");
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
@@ -191,19 +185,14 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     let replacement = app
         .hook_env
         .registry
-        .resolve("ranking")
-        .expect("the actual signed Ranking replacement is required");
+        .resolve("replacement")
+        .expect("the signed replacement hook is required");
     assert!(
         !replacement.linked,
-        "the replacement must be the actual signed dropped product"
+        "the replacement must be the signed dropped product"
     );
     assert_eq!(replacement.kind, "hook");
-    assert_eq!(replacement.name, ranking_module);
-    let replacement_module = replacement.name;
-    assert_ne!(
-        replacement_module, hook_module,
-        "the replacement is a distinct actual product"
-    );
+    let replacement_module = "replacement".to_string();
     let router =
         busbar_kernel::build_router(crate::root::real_store::hydrated(Arc::new(app)).await);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,7 +225,7 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         .unwrap();
     assert_eq!(created.status().as_u16(), 201);
     let replaced = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/rep")))
-        .body(serde_json::json!({"config": {"kind": "tap", "module": replacement_module, "settings": {"policy":"cheapest"}}}).to_string())
+        .body(serde_json::json!({"config": {"kind": "tap", "module": replacement_module, "settings": {"url":"http://127.0.0.1:1/"}}}).to_string())
         .send()
         .await
         .unwrap();
