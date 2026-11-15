@@ -2,49 +2,48 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Initialized owner-byte custody observed immediately before actual System deallocation.
+//!
+//! The observer is the SDK boundary's `Watch` (AGREED Q24): it reads ONE named owner's initialized
+//! prefix as that owner is freed, so a case that watches several owners runs once per owner.
 
 #[cfg(target_os = "linux")]
 use crate::config;
 #[cfg(target_os = "linux")]
-use crate::owner_custody_tests::custody;
-#[cfg(target_os = "linux")]
-use custody::{stop_watching, watch_allocations_of, watch_owner_prefix, OwnerProbe};
+use crate::owner_custody_tests::custody::{Block, ALLOCATOR, WIPED};
 
 #[cfg(target_os = "linux")]
 #[test]
 fn retired_targets_wipe_each_owned_url_serialization() {
-    // SAFETY: all registered URLs stay initialized, exclusively owned, and on this thread
-    // until each is dropped below. Only each full serialization's initialized prefix is named.
-    let probe = unsafe { OwnerProbe::start().expect("Linux memory observer") };
-    let target = config::open(
-        br#"{"url":"https://operator:password-canary@receiver.example/private-canary?key=query-canary"}"#,
-    ).unwrap();
-    let clone = target.clone();
-    let settings = serde_json::json!({"timeout_ms":777});
-    let updated = config::configure(&target, settings.as_object().unwrap())
-        .unwrap()
-        .unwrap();
-    let mut registered = 0;
-    for target in [&target, &clone, &updated] {
-        let bytes = target.url.as_str().as_bytes();
-        registered += 1;
-        // SAFETY: Url::as_str names the entire owned serialization, not spare capacity or
-        // object representation. Its owner stays on this thread until the explicit drops.
-        unsafe { watch_owner_prefix(bytes) };
-        registered += 1;
-        // SAFETY: the actual Target also exclusively owns the initialized raw URL spelling.
-        unsafe { watch_owner_prefix(target.url_text.as_bytes()) };
-    }
-    drop(updated);
-    drop(clone);
-    drop(target);
-    let observed = probe.finish();
-    assert_eq!(observed.payloads.len(), registered);
-    for payload in observed.payloads {
-        assert!(payload.freed, "{payload:?}");
-        assert!(!payload.reallocated, "{payload:?}");
-        assert_eq!(payload.bytes_read, payload.len, "{payload:?}");
-        assert!(payload.wiped, "{payload:?}");
+    // Three targets, each owning two initialized serializations of its URL (the parsed url and
+    // the raw spelling): six owners, each watched over the same drops.
+    for owner in 0..6 {
+        let target = config::open(
+            br#"{"url":"https://operator:password-canary@receiver.example/private-canary?key=query-canary"}"#,
+        ).unwrap();
+        let clone = target.clone();
+        let settings = serde_json::json!({"timeout_ms":777});
+        let updated = config::configure(&target, settings.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        // Url::as_str names the entire owned serialization, not spare capacity or object
+        // representation; the actual Target also exclusively owns the raw URL spelling.
+        let bytes = {
+            let target = [&target, &clone, &updated][owner / 2];
+            if owner % 2 == 0 {
+                target.url.as_str().as_bytes()
+            } else {
+                target.url_text.as_bytes()
+            }
+        };
+        let (at, len) = (bytes.as_ptr(), bytes.len());
+        let freed = ALLOCATOR.armed_here(b"", || {
+            ALLOCATOR.block(at, len);
+            drop(updated);
+            drop(clone);
+            drop(target);
+        });
+        // Freed in the scope (`Some`) and wiped: a reallocated or unwiped owner reads non-zero.
+        assert_eq!(freed.block, WIPED, "owner {owner}: {freed:?}");
     }
 }
 
@@ -61,21 +60,20 @@ fn a_url_replacing_configure_wipes_the_superseded_url_serializations() {
         (target.url.as_str(), target.url_text.as_str()),
         (&*old, &*old)
     );
-    // Every allocation the merge makes for the short new url stays well under LEN bytes, so the
-    // allocations of exactly LEN bytes are the merge's clone of the old url and of its text.
+    // The short new url holds no credential, so every block the merge frees that still held the
+    // old url's credential (its clone of the old url, or of its text) is an unwiped copy.
     let settings = serde_json::json!({"url": "https://next.example/"});
     let settings = settings.as_object().unwrap();
-    // SAFETY: only allocations made on this thread during the merge below are registered: the two
-    // String clones of the old url, each fully initialized by its copy and dropped in the merge.
-    let probe = unsafe { OwnerProbe::start().expect("Linux memory observer") };
-    // SAFETY: as above; every LEN-byte allocation the merge makes is a fully copied clone.
-    unsafe { watch_allocations_of(LEN) };
-    let updated = config::configure(&target, settings).unwrap().unwrap();
-    stop_watching();
-    let observed = probe.finish();
+    let mut updated = None;
+    let freed = ALLOCATOR.armed_here(b"password-canary", || {
+        updated = Some(config::configure(&target, settings).unwrap().unwrap());
+    });
+    let updated = updated.expect("the merge answered");
     assert_eq!(updated.url.as_str(), "https://next.example/");
     assert_eq!(updated.url_text, "https://next.example/");
-    assert_wiped(observed, 2);
+    // The merge freed its two superseded copies, and neither held the credential.
+    assert!(freed.count >= 2, "{freed:?}");
+    assert_eq!(freed.blocks_containing_canary, 0, "{freed:?}");
     drop(updated);
     drop(target);
 }
@@ -83,24 +81,19 @@ fn a_url_replacing_configure_wipes_the_superseded_url_serializations() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_initialized_payload_observer_detects_an_unwiped_control() {
-    // SAFETY: this String is exclusively owned, initialized and dropped on this thread.
-    let probe = unsafe { OwnerProbe::start().expect("Linux memory observer") };
     let control = String::from("unwiped-control-canary");
-    // SAFETY: registers only the String's initialized allocation prefix at its base.
-    unsafe { watch_owner_prefix(control.as_bytes()) };
-    drop(control);
-    let observed = probe.finish();
-    assert!(!observed.payloads.is_empty());
-    for payload in observed.payloads {
-        assert!(
-            payload.freed && payload.bytes_read == payload.len,
-            "{payload:?}"
-        );
-        assert!(
-            !payload.wiped,
-            "the negative control was not detected: {payload:?}"
-        );
-    }
+    let freed = ALLOCATOR.armed_here(b"unwiped-control-canary", || {
+        ALLOCATOR.block(control.as_ptr(), control.len());
+        drop(control);
+    });
+    assert_eq!(
+        freed.block,
+        Some(Block {
+            nonzero: true,
+            canary: true
+        }),
+        "the negative control was not detected: {freed:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -108,48 +101,40 @@ fn the_initialized_payload_observer_detects_an_unwiped_control() {
 fn the_forwarders_response_reader_wipes_its_initialized_echo_buffers_on_return_and_unwind() {
     use busbar_contract::abi::sdk::exchange::ExchangeResponse;
     for unwind in [false, true] {
-        let response = ExchangeResponse {
-            status: 503,
-            reason: Some(b"denied PASSWORDCANARY".to_vec()),
-            fields: vec![(b"x-token".to_vec(), b"FIELDCANARY".to_vec())],
-            body: b"BODYCANARY".to_vec(),
-        };
-        // SAFETY: each response allocation stays exclusively owned on this thread through the
-        // real reader's return or unwind. Only initialized allocation prefixes are registered.
-        let probe = unsafe { OwnerProbe::start().expect("Linux memory observer") };
-        for bytes in [
-            response.reason.as_ref().unwrap().as_slice(),
-            response.fields[0].0.as_slice(),
-            response.fields[0].1.as_slice(),
-            response.body.as_slice(),
-        ] {
-            // SAFETY: every slice is the complete initialized prefix at its owned allocation base.
-            unsafe { watch_owner_prefix(bytes) };
+        // Four owned response allocations, each watched through the real reader's return or
+        // unwind; only each one's complete initialized prefix at its allocation base is named.
+        for owner in 0..4 {
+            let response = ExchangeResponse {
+                status: 503,
+                reason: Some(b"denied PASSWORDCANARY".to_vec()),
+                fields: vec![(b"x-token".to_vec(), b"FIELDCANARY".to_vec())],
+                body: b"BODYCANARY".to_vec(),
+            };
+            let bytes = [
+                response.reason.as_ref().unwrap().as_slice(),
+                response.fields[0].0.as_slice(),
+                response.fields[0].1.as_slice(),
+                response.body.as_slice(),
+            ][owner];
+            let (at, len) = (bytes.as_ptr(), bytes.len());
+            let mut outcome = None;
+            let freed = ALLOCATOR.armed_here(b"", || {
+                ALLOCATOR.block(at, len);
+                outcome = Some(std::panic::catch_unwind(|| {
+                    crate::reply::read_response(response, |response| {
+                        assert_eq!(response.status, 503);
+                        assert!(response
+                            .reason
+                            .as_deref()
+                            .unwrap()
+                            .ends_with(b"PASSWORDCANARY"));
+                        assert!(!unwind, "exercise the response owner's unwind path");
+                    })
+                }));
+            });
+            let outcome = outcome.expect("the reader ran");
+            assert_eq!(outcome.is_err(), unwind);
+            assert_eq!(freed.block, WIPED, "owner {owner}: {freed:?}");
         }
-        let outcome = std::panic::catch_unwind(|| {
-            crate::reply::read_response(response, |response| {
-                assert_eq!(response.status, 503);
-                assert!(response
-                    .reason
-                    .as_deref()
-                    .unwrap()
-                    .ends_with(b"PASSWORDCANARY"));
-                assert!(!unwind, "exercise the response owner's unwind path");
-            })
-        });
-        assert_eq!(outcome.is_err(), unwind);
-        assert_wiped(probe.finish(), 4);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn assert_wiped(observed: custody::Observations, expected: usize) {
-    assert_eq!(observed.payloads.len(), expected);
-    for payload in observed.payloads {
-        assert!(
-            payload.freed && payload.bytes_read == payload.len && payload.wiped,
-            "{payload:?}"
-        );
-        assert!(!payload.reallocated, "{payload:?}");
     }
 }

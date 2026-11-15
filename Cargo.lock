@@ -342,6 +342,7 @@ name = "busbar-hook-webrequest"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "busbar-plugin-test",
  "http",
  "jsonschema",
  "reqwest",
