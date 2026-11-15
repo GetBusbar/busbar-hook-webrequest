@@ -6,6 +6,25 @@
 //! parts it cuts by are computed once per target, at config time, by its parent.
 
 use busbar_contract::abi::sdk::url as sdk_url;
+use busbar_contract::secure::SecureString;
+
+/// A part the scrub cuts by: readable text it hands the SDK an owned copy of.
+pub trait Part: AsRef<str> + PartialEq {
+    /// An owned copy of the part, for the list the SDK scrub consumes.
+    fn copied(&self) -> String;
+}
+
+impl Part for String {
+    fn copied(&self) -> String {
+        self.clone()
+    }
+}
+
+impl Part for SecureString {
+    fn copied(&self) -> String {
+        self.clone().into_string()
+    }
+}
 
 /// Whether `text` holds `part`. A failure's words are short, where finding `part`'s first byte
 /// (`str::find` of an ASCII char is a `memchr`) and comparing there costs less than setting up
@@ -52,11 +71,7 @@ fn holds(text: &str, part: &str) -> bool {
 /// than all of them. That reasoning needs `parts` in [`super::cut_order`] (what a
 /// [`crate::door::Live`] holds); `parts` in any other order are all handed over, as written.
 #[must_use]
-pub fn scrub_into<P: AsRef<str> + PartialEq>(
-    text: &str,
-    parts: &[P],
-    mut list: Vec<String>,
-) -> String {
+pub fn scrub_into<P: Part>(text: &str, parts: &[P], mut list: Vec<String>) -> String {
     list.clear();
     let in_cut_order = parts.windows(2).all(|w| {
         let (longer, next) = (w[0].as_ref(), w[1].as_ref());
@@ -64,7 +79,7 @@ pub fn scrub_into<P: AsRef<str> + PartialEq>(
     });
     if !in_cut_order || parts.first().is_some_and(|p| p.as_ref().is_empty()) {
         // The SDK scrub consumes its list: every part, copied once per failed exchange text.
-        list.extend(parts.iter().map(|p| String::from(p.as_ref())));
+        list.extend(parts.iter().map(Part::copied));
         return sdk_url::scrub(text, list, false);
     }
     // The parts this text can be cut by, gathered into the list the SDK scrub consumes.
@@ -85,7 +100,7 @@ pub fn scrub_into<P: AsRef<str> + PartialEq>(
                 }
             })
             .flatten()
-            .map(|p| String::from(p.as_ref())),
+            .map(Part::copied),
     );
     sdk_url::scrub(text, list, false)
 }

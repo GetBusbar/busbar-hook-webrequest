@@ -408,11 +408,12 @@ pub fn cut_order(parts: Vec<String>) -> Parts {
     )
 )]
 mod scrub;
+pub use scrub::Part;
 
 /// `text` with every one of `parts` cut by the request-path scrub, into a list of its own that the
 /// SDK scrub consumes.
 #[must_use]
-pub fn scrub<P: AsRef<str> + PartialEq>(text: &str, parts: &[P]) -> String {
+pub fn scrub<P: Part>(text: &str, parts: &[P]) -> String {
     scrub::scrub_into(text, parts, Vec::new())
 }
 
