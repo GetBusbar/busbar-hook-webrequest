@@ -510,6 +510,7 @@ impl HookOpen for Open {
 busbar_contract::hook_door! {
     open: Open,
     statement: STATEMENT,
+    former_names: &["busbar-webrequest"],
 }
 
 #[cfg(test)]
