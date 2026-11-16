@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The settings document: what `check` and `open` accept, the credential rules, and the 1.x `timeout_ms`
+//! conversion (IF §7.2, WBS rule 14: the timeout is core's `limits.timeout_ms` now).
+
+use crate::settings::{load, target, MAX_TIMEOUT_MS};
+use crate::TIMEOUT_CLAMPED;
+
+fn refused(text: &str) -> String {
+    load(text.as_bytes())
+        .err()
+        .unwrap_or_else(|| panic!("{text:?} was accepted"))
+}
+
+/// A current bag converts to nothing: one read, no write back.
+#[test]
+fn a_current_bag_settles_nothing() {
+    let loaded = load(br#"{"url":"https://hooks.example/x"}"#).unwrap();
+    assert!(loaded.converted.is_none());
+    assert!(loaded.warnings.is_empty());
+    assert_eq!(&**loaded.target.url, "https://hooks.example/x");
+    assert!(loaded.target.authorization.is_none());
+}
+
+/// A 1.x `timeout_ms` becomes `limits.timeout_ms`, and the canonical bag is the rest, in the operator's order.
+#[test]
+fn a_timeout_ms_becomes_a_core_limit_and_leaves_the_bag() {
+    let loaded = load(br#"{"timeout_ms":250,"url":"http://127.0.0.1:9/x"}"#).unwrap();
+    let converted = loaded.converted.expect("an older bag is converted");
+    assert_eq!(converted.config, r#"{"url":"http://127.0.0.1:9/x"}"#);
+    assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
+    assert!(loaded.warnings.is_empty());
+    // The canonical bag is a fixed point.
+    assert!(load(converted.config.as_bytes())
+        .unwrap()
+        .converted
+        .is_none());
+}
+
+/// 1.5.5 clamped to [1, 5000]: so does the conversion, and says so under 7154.
+#[test]
+fn an_out_of_range_timeout_is_clamped_and_logged() {
+    for (written, kept) in [(0, 1), (1, 1), (5000, 5000), (5001, 5000), (u64::MAX, 5000)] {
+        let bag = format!(r#"{{"url":"https://h.example/","timeout_ms":{written}}}"#);
+        let loaded = load(bag.as_bytes()).unwrap();
+        let limits = loaded.converted.unwrap().limits.unwrap();
+        assert_eq!(limits, format!(r#"{{"timeout_ms":{kept}}}"#), "{bag}");
+        let clamped = !(1..=MAX_TIMEOUT_MS).contains(&written);
+        assert_eq!(
+            loaded.warnings.iter().any(|w| w.error == TIMEOUT_CLAMPED),
+            clamped,
+            "{bag}"
+        );
+    }
+}
+
+/// `timeout_ms: null` is "unset": the key leaves the bag and no limit is filed.
+#[test]
+fn a_null_timeout_is_dropped_without_a_limit() {
+    let loaded = load(br#"{"url":"https://h.example/","timeout_ms":null}"#).unwrap();
+    let converted = loaded.converted.unwrap();
+    assert_eq!(converted.config, r#"{"url":"https://h.example/"}"#);
+    assert!(converted.limits.is_none());
+}
+
+/// An unknown key is ignored (refusing it would break existing documents), and never silently.
+#[test]
+fn an_unknown_key_is_kept_and_warned_about() {
+    let loaded = load(br#"{"url":"https://h.example/","retries":3}"#).unwrap();
+    assert!(loaded.converted.is_none());
+    assert_eq!(loaded.warnings.len(), 1);
+    assert!(loaded.warnings[0].text.contains("retries"));
+}
+
+#[test]
+fn bad_settings_are_refused_in_words_that_start_with_the_alias() {
+    for text in [
+        "",
+        "  ",
+        "null",
+        "[]",
+        "1",
+        "{}",
+        r#"{"url":3}"#,
+        r#"{"url":""}"#,
+        r#"{"url":"  "}"#,
+        r#"{"url":"https://h.example/","timeout_ms":-1}"#,
+        r#"{"url":"https://h.example/","timeout_ms":"5"}"#,
+        r#"{"url":"https://h.example/","timeout_ms":1.5}"#,
+        r#"{"url":"ftp://h.example/"}"#,
+        r#"{"url":"not a url"}"#,
+        r#"{"url":"https://tok/en@hooks.example/x"}"#,
+    ] {
+        let why = refused(text);
+        assert!(why.starts_with("webrequest: "), "{text}: {why}");
+    }
+}
+
+/// A refusal echoes nothing of the url but its scheme: the url can carry a credential.
+#[test]
+fn a_refusal_never_echoes_the_url() {
+    for raw in [
+        "ftp://user:hunter2@h.example/",
+        "https://tok/en@hooks.example/x",
+        "admin:hunter2@h.example",
+    ] {
+        let why = target(raw).err().expect("refused");
+        assert!(
+            !why.contains("hunter2") && !why.contains("hooks.example"),
+            "{why}"
+        );
+    }
+}
+
+/// The userinfo becomes a Basic credential and leaves the url; the fragment never goes on the wire.
+#[test]
+fn userinfo_becomes_a_basic_header_and_leaves_the_url() {
+    let t = target("https://user:p%40ss@h.example/hook?x=1#frag").unwrap();
+    assert_eq!(&**t.url, "https://h.example/hook?x=1");
+    // base64("user:p@ss")
+    assert_eq!(
+        t.authorization.as_deref().map(Vec::as_slice),
+        Some(&b"Basic dXNlcjpwQHNz"[..])
+    );
+    // A username alone is a credential too (RFC 7617: empty password).
+    let t = target("https://user@h.example/").unwrap();
+    assert_eq!(
+        t.authorization.as_deref().map(Vec::as_slice),
+        Some(&b"Basic dXNlcjo="[..])
+    );
+    assert!(target("https://user%3Aname:pw@h.example/").is_err());
+    assert!(target("https://%ff:pw@h.example/").is_err());
+}
+
+#[test]
+fn the_debug_form_of_a_target_shows_nothing() {
+    let t = target("https://user:hunter2@h.example/").unwrap();
+    assert_eq!(format!("{t:?}"), "Target { .. }");
+}
