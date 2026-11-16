@@ -10,7 +10,7 @@
 use busbar_plugin_abi::fail::{fact, failed, Fail};
 use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec};
 use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Rec, RecErr, Records};
-use sonic_rs::JsonValueTrait as _;
+use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use crate::json::{array, Obj};
 

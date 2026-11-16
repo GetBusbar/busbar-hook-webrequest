@@ -11,7 +11,7 @@
 
 use base64::Engine as _;
 use percent_encoding::percent_decode;
-use sonic_rs::JsonValueTrait as _;
+use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 use url::Position;
 use zeroize::Zeroizing;
 

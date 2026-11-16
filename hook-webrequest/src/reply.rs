@@ -10,7 +10,7 @@
 
 use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
 use busbar_plugin_abi::records::{Full, Reply, Writer as _};
-use sonic_rs::JsonValueTrait as _;
+use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use crate::ALIAS;
 
