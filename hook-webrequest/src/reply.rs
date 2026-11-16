@@ -1,170 +1,354 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The reply rules: the status rule, the body cap, the nesting-depth guard and the length-only
-//! parse error, and what a failure MEANS per op. The framed http exchange hands back its status,
-//! reason phrase and body; [`interpret`] is what the plugin makes of them. The failure text itself
-//! is worded in the cold sibling ([`crate::cold`]).
+//! The reply rules: the status rule, the body cap, the nesting-depth guard, what the target's JSON means (the
+//! 1.5.5 reply lowering, which busbar's SDK did and a plugin does now), and the hook records it becomes.
+//!
+//! The reply is the operator's service's answer: `{"reject": {..}}`, `{"restrict": {"tags_any": [..]}}`,
+//! `{"order": [..]}`, `{"prioritize": [..]}`, `{"abstain": true}` or `{}` at a decision point, and
+//! `{"rewrite": {"messages": [..]}}` at a rewrite point. A reject or restrict always takes precedence.
 
-use crate::config::Json;
-use crate::{FORWARD_FAILED, NOTIFY_DROPPED};
+use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
+use busbar_plugin_abi::records::{Full, Reply, Writer as _};
+use sonic_rs::JsonValueTrait as _;
 
-pub use crate::cold::{cap_exceeded, error_status, non_success_status};
-pub(crate) use crate::cold::{not_a_status, redirect_not_followed, request_failed_with};
+use crate::ALIAS;
 
-/// Read an SDK response while retaining its raw body, reason and fields in wiping custody.
-pub fn read_response<T>(
-    response: busbar_contract::abi::sdk::exchange::ExchangeResponse,
-    read: impl FnOnce(&busbar_contract::abi::sdk::exchange::ExchangeResponse) -> T,
-) -> T {
-    crate::wiping::read_wiped(response, read)
-}
-
-/// Maximum reply body accepted from the target, in bytes: the reply is a small ranking/verdict object, so
-/// a body past this is a hostile or buggy target.
-pub const MAX_REPLY_BYTES: usize = 64 * 1024;
+/// Maximum reply body accepted from the target, in bytes: the reply is a small ranking or verdict object, so a
+/// body past this is a hostile or buggy target. The FETCH states it as its `max_body`.
+pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 /// Maximum JSON nesting depth accepted in a reply (busbar's `MAX_JSON_DEPTH`, a security floor).
-pub const MAX_REPLY_DEPTH: usize = busbar_contract::spans::MAX_JSON_DEPTH;
-
-/// The transport failure text: connect, send, timeout and a malformed head all read as this, with the
-/// URL removed so a `?token=` never reaches the engine's log.
-pub(crate) const REQUEST_FAILED: &str =
-    concat!(alias_lit!(), ": request failed: error sending request");
-
-const _: () = assert!(MAX_REPLY_BYTES == 65536);
+const MAX_REPLY_DEPTH: usize = 128;
 
 /// The longest remote reason phrase a failure text shows, in characters.
-pub const MAX_PHRASE_CHARS: usize = 128;
+const MAX_PHRASE_CHARS: usize = 128;
 
-/// The remote's reason phrase as a log line may carry it: cut to [`MAX_PHRASE_CHARS`] characters
-/// (marked with `\u{2026}`) and `Debug`-escaped, so a hostile target cannot flood the log, forge a line
-/// or send terminal control bytes. An apostrophe stays as is (the 1.5.5 client showed it so).
-/// Written straight into the failure text, with no intermediate string.
-pub(crate) struct LoggablePhrase<'a>(pub(crate) &'a str);
+const INVALID_REPLY: &str = "hook reply must be a JSON object";
+const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
+const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
+const INVALID_REWRITE: &str = "hook rewrite must be an object with a messages array";
 
-impl std::fmt::Display for LoggablePhrase<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use std::fmt::Write as _;
-        for (i, c) in self.0.chars().enumerate() {
-            if i >= MAX_PHRASE_CHARS {
-                return f.write_char('\u{2026}');
-            }
-            if c == '\'' {
-                f.write_char(c)?;
-            } else {
-                for e in c.escape_debug() {
-                    f.write_char(e)?;
-                }
-            }
-        }
-        Ok(())
-    }
+/// Why a target's answer is no usable reply: the text, in this plugin's words, never the url. An error status
+/// is worded with its code in parentheses, from which the Fail takes the backend-status fact.
+pub(crate) type Failure = String;
+
+/// What a decision point's reply means.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// No opinion.
+    Abstain,
+    /// Prefer this order of candidate indices (an empty order is an abstain).
+    Prefer(Vec<u32>),
+    /// Prefer an unordered set (an empty set is an abstain).
+    Prioritize(Vec<u32>),
+    /// Refuse the request. `status` is the hook's own opinion, `None` when it stated none that fits.
+    Reject {
+        status: Option<u16>,
+        message: String,
+    },
+    /// Narrow to the candidates carrying any of these tags.
+    Restrict(Vec<String>),
 }
 
-/// Whether `status` fits the three-digit HTTP status field. This is a syntax check, not a success
-/// predicate. The exchange reports a code that fits no `u16` as `0`.
+/// What a rewrite point's reply means.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rewrite {
+    /// No change.
+    Abstain,
+    /// Rewrite the request: the conversation JSON (`{"messages": [..], ..}`).
+    Rewrite(Vec<u8>),
+    /// Refuse the request.
+    Reject {
+        status: Option<u16>,
+        message: String,
+    },
+}
+
+/// Whether `bytes` nest deeper than `max` (a scan, so a deeply nested body is refused BEFORE it is parsed).
+pub(crate) fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `status` fits the three-digit HTTP status field (a syntax check, not a success predicate).
 fn is_status_code(status: u16) -> bool {
     (100..1000).contains(&status)
 }
 
-/// Parse a reply body into a `Json`, rejecting a pathologically nested body BEFORE building the value.
-pub fn parse_reply(bytes: &[u8]) -> Result<Json, String> {
-    if exceeds_max_depth(bytes, MAX_REPLY_DEPTH) {
-        return Err(crate::cold::too_deep(bytes.len()));
-    }
-    serde_json::from_slice(bytes).map_err(|_| crate::cold::invalid_json(bytes.len()))
-}
-
-/// The nesting-depth scanner is busbar's own (one copy, so a core fix or a changed floor reaches this
-/// plugin at a `.busbar-ref` bump).
-pub use busbar_contract::spans::exceeds_max_depth;
-
-/// The endpoint's answer as the framed http exchange hands it back: its status, reason phrase and
-/// body. The door bounds collection to [`MAX_REPLY_BYTES`]; the check here also bounds direct calls.
+/// The body of a 2xx answer to a decision or rewrite op, parsed.
 ///
-/// Only a 2xx response carries a decision or transform reply. Redirects are never followed; every
-/// other final status fails the call so the host applies `on_error`. An EMPTY body is a failure
-/// whatever the status, a `204` included: an abstain is a deliberate `{}` or `{"abstain":true}`,
-/// never a missing body.
-///
-/// A body that is not JSON (or is too deep) fails; any JSON value is returned as is, and busbar's
-/// reply lowering reads its meaning.
+/// Only a 2xx response carries a reply. Redirects are never followed; every other final status fails the call so
+/// the host applies `on_error`. An EMPTY body is a failure whatever the status, a `204` included: an abstain is a
+/// deliberate `{}` or `{"abstain":true}`, never a missing body. A body that is not JSON (or is too deep) fails.
 ///
 /// # Errors
 /// The failure text.
-pub fn interpret(status: u16, phrase: Option<&str>, body: &[u8]) -> Result<Json, String> {
-    if !is_status_code(status) {
-        return Err(not_a_status(status));
-    }
-    if (400..600).contains(&status) {
-        return Err(error_status(status, phrase));
-    }
-    if (300..400).contains(&status) {
-        return Err(redirect_not_followed(status));
-    }
-    if !(200..300).contains(&status) {
-        return Err(non_success_status(status));
-    }
+pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<sonic_rs::Value, Failure> {
+    check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
         return Err(cap_exceeded());
     }
     if body.is_empty() {
-        return Err(crate::cold::empty_reply(status));
+        return Err(format!("{ALIAS}: empty reply (HTTP status {status})"));
     }
-    parse_reply(body)
+    if exceeds_max_depth(body, MAX_REPLY_DEPTH) {
+        return Err(format!(
+            "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
+            body.len()
+        ));
+    }
+    sonic_rs::from_slice(body)
+        .map_err(|_| format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len()))
 }
 
-/// Whether a `notify` was delivered: a 2xx or 3xx head acknowledges delivery without following a
-/// redirect or reading the body. A tap's answer carries no meaning, so a `204` is no warning.
+/// Whether a `notify` was delivered: a 2xx or 3xx answer acknowledges delivery without following a redirect or
+/// reading the body. A tap's answer carries no meaning, so a `204` is no warning.
 ///
 /// # Errors
 /// The failure text for any other final status.
-pub fn delivered(status: u16, phrase: Option<&str>) -> Result<(), String> {
+pub(crate) fn delivered(status: u16) -> Result<(), Failure> {
+    check_status(status, true)
+}
+
+fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
     if !is_status_code(status) {
-        return Err(not_a_status(status));
+        return Err(format!(
+            "{ALIAS}: target answered no valid HTTP status (got {status})"
+        ));
     }
     if (400..600).contains(&status) {
-        return Err(error_status(status, phrase));
+        return Err(error_status(status));
     }
-    if !(200..400).contains(&status) {
-        return Err(non_success_status(status));
+    if (300..400).contains(&status) {
+        if accept_redirect {
+            return Ok(());
+        }
+        return Err(format!(
+            "{ALIAS}: target answered a redirect that was not followed (HTTP status {status})"
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "{ALIAS}: target answered a non-success HTTP status ({status})"
+        ));
     }
     Ok(())
 }
 
-/// `decide`: any failure (transport, error status, timeout, malformed, oversize or over-deep reply, an
-/// envelope that cannot be sent) is the hook FAILING, not a verdict: the failure text goes on to the
-/// host, which applies the pool's `on_error`. A reply the target sends deliberately (`{}`,
-/// `{"abstain":true}`) is an abstain. The shared SDK lowering validates the hook reply and selects
-/// the verdict; this forwarder does not implement a second semantic parser. A forwarding failure is
-/// also logged to the plugin's log (a warn).
-///
-/// # Errors
-/// The failure text, passed through.
-pub fn decide(reply: Result<Json, String>) -> Result<Json, String> {
-    reply.inspect_err(
-        |e| tracing::warn!(diag = %FORWARD_FAILED, "{e}; decide failed (on_error applies)"),
-    )
+/// The failure for an error status (4xx/5xx), worded without the URL and with the canonical reason phrase (the
+/// FETCH answer carries none), cut to [`MAX_PHRASE_CHARS`].
+fn error_status(code: u16) -> String {
+    let (class, status) = match http::StatusCode::from_u16(code) {
+        Ok(c) if c.is_client_error() => ("client", c),
+        Ok(c) => ("server", c),
+        Err(_) => ("server", http::StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let phrase: String = status.to_string().chars().take(MAX_PHRASE_CHARS).collect();
+    format!("{ALIAS}: target returned an error status: HTTP status {class} error ({phrase})")
 }
 
-/// `transform`: any failure is the hook FAILING (the host's `on_error` for transform), as
-/// [`decide`]; a deliberate `{}` proceeds with the ORIGINAL body, and a parsed `reject` in the reply
-/// is honoured by the engine. The failure is logged to the plugin's log (a warn).
-///
-/// # Errors
-/// The failure text, passed through.
-pub fn transform(reply: Result<Json, String>) -> Result<Json, String> {
-    reply.inspect_err(
-        |e| tracing::warn!(diag = %FORWARD_FAILED, "{e}; transform failed (on_error applies)"),
-    )
+/// The failure for a body past [`MAX_REPLY_BYTES`].
+pub(crate) fn cap_exceeded() -> String {
+    format!("{ALIAS}: response exceeded 65536 byte cap")
 }
 
-/// `notify`: fire-and-forget. The reply is not read for meaning and every error is dropped from the
-/// verdict: a tap can NEVER delay or fail the served request. A failure is logged to the plugin's log
-/// (a warn).
-pub fn notify(reply: Result<Json, String>) {
-    if let Err(e) = reply {
-        tracing::warn!(diag = %NOTIFY_DROPPED, "{e}; notify dropped");
+/// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).
+fn reject_of(r: &sonic_rs::Value) -> (Option<u16>, String) {
+    let status = r
+        .get("status")
+        .and_then(|s| s.as_i64())
+        .and_then(|s| u16::try_from(s).ok());
+    let message = r
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_owned();
+    (status, message)
+}
+
+/// A present reply verb: anything but explicit false or null. Refusal verbs stay conservative: malformed details
+/// cannot turn an expressed refusal into permission.
+fn verb(v: Option<&sonic_rs::Value>) -> Option<&sonic_rs::Value> {
+    v.filter(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+/// A JSON array of candidate indices; any other member is a malformed decision.
+fn indices(v: &sonic_rs::Value) -> Option<Vec<u32>> {
+    v.as_array()?
+        .iter()
+        .map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
+        .collect()
+}
+
+/// Read a decision reply. Malformed decision fields fail the call so the configured failure policy applies; a
+/// reject or restrict always takes precedence.
+///
+/// # Errors
+/// The failure text.
+pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision, &'static str> {
+    if !reply.is_object() {
+        return Err(INVALID_REPLY);
+    }
+    if let Some(r) = verb(reply.get("reject")) {
+        let (status, message) = reject_of(r);
+        return Ok(Decision::Reject { status, message });
+    }
+    if let Some(r) = verb(reply.get("restrict")) {
+        let Some(tags) = r.get("tags_any").and_then(|t| t.as_array()) else {
+            return Err(INVALID_RESTRICTION);
+        };
+        let mut kept = Vec::new();
+        for tag in tags.iter() {
+            // A NUL is the wire's tag separator: a tag holding one would split into two on the host.
+            let Some(tag) = tag.as_str().filter(|t| !t.contains('\0')) else {
+                return Err(INVALID_RESTRICTION);
+            };
+            let tag = tag.trim();
+            if !tag.is_empty() {
+                kept.push(tag.to_owned());
+            }
+        }
+        return Ok(Decision::Restrict(kept));
+    }
+    let order = optional_indices(reply.get("order"))?;
+    let prioritize = optional_indices(reply.get("prioritize"))?;
+    let abstain = match reply.get("abstain") {
+        None => false,
+        Some(v) => v.as_bool().ok_or(INVALID_DECISION)?,
+    };
+    if abstain {
+        return Ok(Decision::Abstain);
+    }
+    if let Some(set) = prioritize {
+        return if order.is_some() {
+            Err(INVALID_DECISION)
+        } else {
+            Ok(Decision::Prioritize(set))
+        };
+    }
+    Ok(order.map_or(Decision::Abstain, Decision::Prefer))
+}
+
+/// `Some(indices)` for an array of indices, `None` for an absent or null member, an error for anything else.
+fn optional_indices(v: Option<&sonic_rs::Value>) -> Result<Option<Vec<u32>>, &'static str> {
+    match v {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => indices(v).map(Some).ok_or(INVALID_DECISION),
+    }
+}
+
+/// Read a rewrite reply. A malformed requested rewrite fails the call; decision-only fields cannot discard a
+/// valid rewrite or an explicit rejection.
+///
+/// # Errors
+/// The failure text.
+pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite, &'static str> {
+    if !reply.is_object() {
+        return Err(INVALID_REPLY);
+    }
+    if let Some(r) = verb(reply.get("reject")) {
+        let (status, message) = reject_of(r);
+        return Ok(Rewrite::Reject { status, message });
+    }
+    let Some(rewrite) = verb(reply.get("rewrite")) else {
+        if reply.get("abstain").is_some_and(|v| !v.is_boolean()) {
+            return Err(INVALID_DECISION);
+        }
+        return Ok(Rewrite::Abstain);
+    };
+    let Some(messages) = rewrite.get("messages").and_then(|m| m.as_array()) else {
+        return Err(INVALID_REWRITE);
+    };
+    if messages.is_empty() {
+        return Ok(Rewrite::Abstain);
+    }
+    sonic_rs::to_vec(rewrite)
+        .map(Rewrite::Rewrite)
+        .map_err(|_| INVALID_REWRITE)
+}
+
+fn head(verb: u32, reject_status: u32) -> Result<Reply, Full> {
+    let mut reply = Reply::new();
+    reply.put_pod(
+        htag::VERDICT,
+        &Verdict {
+            verb,
+            reject_status,
+        },
+    )?;
+    Ok(reply)
+}
+
+/// The answer for no opinion: VERDICT abstain alone.
+pub(crate) fn abstain() -> Result<Reply, Full> {
+    head(hook::VERB_ABSTAIN, 0)
+}
+
+fn reject(status: Option<u16>, message: &str) -> Result<Reply, Full> {
+    let mut reply = head(hook::VERB_REJECT, u32::from(status.unwrap_or(0)))?;
+    reply.put_text(htag::MESSAGE, message)?;
+    Ok(reply)
+}
+
+/// The records a decision answers with: VERDICT, then ORDER | RESTRICT* | MESSAGE.
+pub(crate) fn decision_answer(decision: &Decision) -> Result<Reply, Full> {
+    match decision {
+        Decision::Abstain => abstain(),
+        Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => abstain(),
+        Decision::Prefer(order) => ordered(hook::VERB_PREFER, order),
+        Decision::Prioritize(set) => ordered(hook::VERB_PRIORITIZE, set),
+        Decision::Reject { status, message } => reject(*status, message),
+        Decision::Restrict(tags) => {
+            let mut reply = head(hook::VERB_RESTRICT, 0)?;
+            for tag in tags {
+                reply.put_text(htag::RESTRICT, tag)?;
+            }
+            Ok(reply)
+        }
+    }
+}
+
+fn ordered(verb: u32, order: &[u32]) -> Result<Reply, Full> {
+    let mut reply = head(verb, 0)?;
+    let bytes: Vec<u8> = order.iter().flat_map(|i| i.to_le_bytes()).collect();
+    reply.put(htag::ORDER, &bytes)?;
+    Ok(reply)
+}
+
+/// The records a rewrite answers with: VERDICT, then REWRITE | MESSAGE.
+pub(crate) fn rewrite_answer(rewrite: &Rewrite) -> Result<Reply, Full> {
+    match rewrite {
+        Rewrite::Abstain => abstain(),
+        Rewrite::Reject { status, message } => reject(*status, message),
+        Rewrite::Rewrite(body) => {
+            let mut reply = head(hook::VERB_REWRITE, 0)?;
+            reply.put(htag::REWRITE, body)?;
+            Ok(reply)
+        }
     }
 }
