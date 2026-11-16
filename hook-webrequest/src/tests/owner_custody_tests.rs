@@ -1,4 +1,7 @@
 //! Observe initialized allocations made by the real door's phrase and transport-error paths.
+//!
+//! The observer is the SDK boundary's `Watch` (AGREED Q24): each production owner the door builds
+//! names its block through [`observe`], and the block's initialized prefix is read as it is freed.
 
 use std::cell::Cell;
 
@@ -12,19 +15,21 @@ type ReplyReader = fn(u16, Option<&str>, &[u8]) -> Result<serde_json::Value, Str
 #[path = "support/custody.rs"]
 pub(super) mod custody;
 
-#[global_allocator]
-static ALLOCATOR: custody::CustodyAllocator = custody::CustodyAllocator::new();
+// Not ported (it needs an SDK row; see the file): the failed response reader's case.
+#[path = "owner_custody_builder_tests.rs"]
+mod builder;
 
 thread_local! {
     static OBSERVING: Cell<bool> = const { Cell::new(false) };
+    /// The owners registered in the current scope, and the last one's length.
+    static REGISTERED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// Called only after an actual production owner has initialized its complete String.
 pub(crate) fn observe(bytes: &[u8]) {
     if OBSERVING.with(Cell::get) {
-        // SAFETY: callers supply a complete initialized owner prefix, retained on this synchronous
-        // thread until that owner drops. No spare capacity or object representation is read.
-        unsafe { custody::watch_owner_prefix(bytes) };
+        REGISTERED.with(|seen| seen.set((seen.get().0 + 1, bytes.len())));
+        custody::ALLOCATOR.block(bytes.as_ptr(), bytes.len());
     }
 }
 
@@ -35,25 +40,37 @@ impl Drop for Observing {
     }
 }
 
-fn observed(run: impl FnOnce()) -> custody::Observations {
-    // SAFETY: registration is restricted to the synchronous production owners described above.
-    let probe = unsafe { custody::OwnerProbe::start().expect("Linux owner observer") };
-    OBSERVING.with(|active| active.set(true));
-    let watching = Observing;
-    run();
-    drop(watching);
-    probe.finish()
+/// What one observed run registered, and what the watched owner held as it was freed.
+#[derive(Debug)]
+struct Observations {
+    registered: usize,
+    len: usize,
+    block: Option<custody::Block>,
 }
 
-fn assert_one_wiped(observations: custody::Observations) {
+fn observed(run: impl FnOnce()) -> Observations {
+    REGISTERED.with(|seen| seen.set((0, 0)));
+    let freed = custody::ALLOCATOR.armed_here(b"", || {
+        OBSERVING.with(|active| active.set(true));
+        let watching = Observing;
+        run();
+        drop(watching);
+    });
+    let (registered, len) = REGISTERED.with(Cell::get);
+    Observations {
+        registered,
+        len,
+        block: freed.block,
+    }
+}
+
+fn assert_one_wiped(observations: Observations) {
     // Exactly one initialized owned phrase/formatted failure is constructed by each call. A
     // mutation bypassing its guard removes its registration and therefore fails this assertion.
-    assert_eq!(observations.payloads.len(), 1, "{observations:?}");
-    let payload = &observations.payloads[0];
-    assert!(payload.len > 0);
-    assert!(payload.freed && payload.wiped, "{payload:?}");
-    assert!(!payload.reallocated, "{payload:?}");
-    assert_eq!(payload.bytes_read, payload.len, "{payload:?}");
+    assert_eq!(observations.registered, 1, "{observations:?}");
+    assert!(observations.len > 0);
+    // Freed in the scope (`Some`), and wiped: a reallocated or unwiped owner reads non-zero.
+    assert_eq!(observations.block, custody::WIPED, "{observations:?}");
 }
 
 fn live() -> std::sync::Arc<Live> {
@@ -138,88 +155,5 @@ pub(crate) fn observe_failure(cause: &busbar_contract::abi::sdk::exchange::OpFai
             observe(text.as_bytes());
         }
         _ => {}
-    }
-}
-
-/// The real SDK constructs ExchangeFailure; its private fields are never forged by this fixture.
-fn builder_failure() -> busbar_contract::abi::sdk::exchange::ExchangeFailure {
-    use busbar_contract::abi::mechanism::call::{OutHead, Outcome};
-    use busbar_contract::abi::mechanism::lifecycle::{slot, ValidateIn};
-    use busbar_contract::abi::mechanism::ticket::HostTables;
-    use busbar_contract::abi::sdk::conn::Host;
-    use busbar_contract::abi::sdk::door::{blank_out, Entry};
-    use busbar_contract::abi::sdk::exchange::{ExchangeFailure, Op};
-    use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
-    use std::cell::RefCell;
-    use std::task::Poll;
-
-    thread_local! {
-        static FAILURE: RefCell<Option<ExchangeFailure>> = const { RefCell::new(None) };
-    }
-    struct Builder;
-    impl SafeSlot for Builder {
-        type Kind = busbar_contract::plugin::markers::HookKind;
-        type In = ValidateIn;
-        type Out = OutHead;
-        type State = ();
-
-        fn call(
-            instance: Instance<'_, (), busbar_contract::plugin::markers::HookKind>,
-            _: Lent<'_, ValidateIn>,
-            _: Out<'_, OutHead>,
-        ) -> Outcome {
-            // SAFETY: HostTables consists of integer handles, optional callbacks and raw pointers;
-            // all-zero means no context, callbacks or nested tables. No connector is called: the
-            // request builder returns its error before the exchange attempts any host operation.
-            let mut tables: HostTables = unsafe { std::mem::zeroed() };
-            tables.size = std::mem::size_of::<HostTables>() as u32;
-            // SAFETY: every nested table is NULL and there are no callable function pointers.
-            let host = unsafe { Host::test_from_raw(&tables) };
-            let op = Op::new(&instance, Some(&host));
-            let result = op.exchange_sealed_bounded_with_head(0, None, 1024, false, || {
-                Err("UNBUILT-CUSTODY-CANARY".to_owned())
-            });
-            let Poll::Ready(Err(failure)) = result else {
-                panic!("builder failure must be immediate");
-            };
-            FAILURE.with(|saved| *saved.borrow_mut() = Some(failure));
-            Outcome::Ready
-        }
-    }
-    // SAFETY: ValidateIn is a plain ABI record of integer fields and pointers; zeroed pointers
-    // denote absent blobs and reason buffer. The exact size and slot are supplied below.
-    let mut input: ValidateIn = unsafe { std::mem::zeroed() };
-    input.head.size = std::mem::size_of::<ValidateIn>() as u32;
-    input.head.op = slot::VALIDATE;
-    let mut output = blank_out::<OutHead>();
-    // SAFETY: this is a validate call with no instance, no lent memory and private complete ABI
-    // records. Safe<Builder> constructs the SDK Instance under the normal entry contract.
-    let outcome = unsafe {
-        Safe::<Builder>::enter(std::ptr::null_mut(), slot::VALIDATE, &input, &mut output)
-    };
-    assert_eq!(outcome, Outcome::Ready);
-    FAILURE.with(|saved| saved.borrow_mut().take().expect("SDK returned failure"))
-}
-
-#[test]
-fn the_real_failed_response_reader_wipes_its_cause_on_return_and_unwind() {
-    for unwind in [false, true] {
-        let failure = builder_failure();
-        let observations = observed(|| {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::door::read_failed_response(failure, |failure| {
-                    assert!(failure.head().is_none());
-                    assert!(!unwind, "exercise failed response reader unwind");
-                    let cause = failure.into_failure();
-                    assert!(matches!(
-                        &cause.0,
-                        busbar_contract::abi::sdk::exchange::OpFailure::Unbuilt(text)
-                            if text == "UNBUILT-CUSTODY-CANARY"
-                    ));
-                });
-            }));
-            assert_eq!(result.is_err(), unwind);
-        });
-        assert_one_wiped(observations);
     }
 }

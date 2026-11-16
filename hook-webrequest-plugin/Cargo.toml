@@ -33,6 +33,10 @@ busbar-hook-webrequest = { path = "../hook-webrequest" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# SDK-SAFE-TEST-HOST port: every test file of this crate but `abi_scan.rs` is LEFT OUT (not ported,
+# not deleted) until the facade rows it needs exist, and still runs against the rows below:
+# busbar-plugin-loader (load_dropped/LinkedRow/rendering_of_raw, sign, registry, Plugin facts),
+# busbar-kernel (KernelServices) and busbar-contract's test-seal. They go with the last left-out file.
 base64 = { workspace = true }
 hex = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -47,6 +51,8 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 tokio = { workspace = true, features = ["rt"] }
 serde_json = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# THE PLUGIN TEST FACADE (SDK-SAFE-TEST-HOST): R131's scan (`tests/abi_scan.rs`) and the safe host.
+busbar-plugin-test = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_WEBREQUEST_CDYLIB"]

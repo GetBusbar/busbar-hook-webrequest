@@ -342,6 +342,7 @@ name = "busbar-hook-webrequest"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "busbar-plugin-test",
  "http",
  "jsonschema",
  "reqwest",
@@ -363,6 +364,7 @@ dependencies = [
  "busbar-hook-webrequest-plugin",
  "busbar-kernel",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "ed25519-dalek",
  "hex",
  "serde_json",
@@ -514,6 +516,15 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=4c826bf2343d632a06085da43ad9ad81b8f9d499#4c826bf2343d632a06085da43ad9ad81b8f9d499"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
 ]
 
 [[package]]
