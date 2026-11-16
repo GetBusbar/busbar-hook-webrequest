@@ -1,269 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_plugin_loader::dispatch::kinds::hook::Hook;
-use busbar_plugin_loader::dispatch::{
-    load_dropped, load_linked, Bind, ConnTable, Dispatcher, LinkedRow, NoSink,
-};
-use std::sync::Arc;
-fn bind(d: &Dispatcher) -> Bind {
-    Bind {
-        instance: Arc::from("webrequest-metadata"),
-        max_inflight_cap: 64,
-        sink: Arc::new(NoSink),
-        dispatcher: d.adopter(),
-        conns: ConnTable::Probe,
-    }
-}
-// These negative inputs retain this product's actual Statement and operation table. Only the
-// numerical ABI/layout declaration or version string is changed; no plugin behavior is copied.
-extern "C" fn metadata_door<const CASE: usize>(
-) -> *const busbar_contract::abi::mechanism::door::Door {
-    use busbar_contract::abi::mechanism::door::{Door, Statement};
-    static DOORS: [std::sync::OnceLock<usize>; 5] = [const { std::sync::OnceLock::new() }; 5];
-    *DOORS[CASE].get_or_init(|| {
-        let mut parts = busbar_hook_webrequest::door().parts();
-        let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-        match CASE {
-            0 => parts.kind_abi = kind.abi_version() + 1,
-            1 => parts.kind_abi = kind.abi_version().wrapping_sub(1),
-            2 => parts.layout = kind.layout_fingerprint() ^ 1,
-            3 => parts.layout = 0,
-            4 => {
-                // SAFETY: the actual product's immutable Statement and all nested ranges are static.
-                let statement = unsafe { parts.statement.read_unaligned() };
-                const OTHER: &str = "0.0.0-conformance-restated";
-                parts.statement = Box::leak(Box::new(Statement {
-                    version: busbar_contract::abi::mechanism::call::AbiStr {
-                        ptr: OTHER.as_ptr(),
-                        len: OTHER.len(),
-                    },
-                    ..statement
-                }));
-            }
-            _ => unreachable!(),
-        }
-        // SAFETY: the actual product's full table and nested Statement ranges remain immutable
-        // and static. Changed metadata is deliberately invalid and judged before any operation.
-        let door = unsafe { Door::__from_parts(parts) };
-        Box::into_raw(Box::new(door)) as usize
-    }) as *const Door
-}
+//! The SDK's conformance suites over this plugin (ABI-MIN3-INTERFACE §14): the hook suite's generic and hook
+//! cases, and `migrate`, which `open`s an older bag through the registry and compares the settled answer. The
+//! suites run the linked `PLUGIN` and, in CI, the release cdylib `BUSBAR_PLUGIN_CDYLIB` names, built in its own
+//! step with no dev units. The one thing this plugin asks of the host is a FETCH of the configured url, which
+//! `FakeNeeds` answers; `check` states that url as the endpoint the suite holds the Need to.
 
-fn metadata_image() -> std::path::PathBuf {
-    let image = std::path::PathBuf::from(
-        std::env::var_os("BUSBAR_PLUGIN_CDYLIB")
-            .expect("BUSBAR_PLUGIN_CDYLIB must name the freshly built actual image"),
-    );
-    assert!(image.is_absolute() && image.is_file());
-    image
-}
+use busbar_hook_webrequest_plugin::PLUGIN;
+use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_abi::records::core_cfg;
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::{self, MigrateExpect};
 
-#[test]
-fn the_actual_kind_abi_is_checked_by_pack_linked_and_dropped_origins() {
-    use busbar_contract::abi::sdk::door::RawDoorFn;
-    use busbar_plugin_loader::dispatch::LoadError;
-    let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-    let host = kind.abi_version();
-    assert_eq!(busbar_hook_webrequest::door().parts().kind_abi, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let honest = LinkedRow::of(busbar_hook_webrequest::door).expect("actual Statement");
-    let _ = load_linked::<Hook>(&honest, bind(&d)).expect("honest linked twin");
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d))
-        .expect("honest dropped twin");
-    for (door, abi) in [
-        (metadata_door::<0> as RawDoorFn, host + 1),
-        (metadata_door::<1>, host.wrapping_sub(1)),
-    ] {
-        let want = LoadError::KindAbi {
-            kind,
-            door: abi,
-            host,
-        };
-        let packed = busbar_plugin_loader::dispatch::load::rendering_of_raw(door)
-            .expect_err("pack refuses another ABI");
-        assert_eq!(packed, want);
-        let linked = LinkedRow::of_raw(door)
-            .and_then(|row| load_linked::<Hook>(&row, bind(&d)).map(|_| ()))
-            .expect_err("linked refuses another ABI");
-        assert_eq!(linked, want);
-        assert!(linked.to_string().contains("rebuild"));
-        let mut statement = honest.statement.clone();
-        let at = busbar_contract::abi::mechanism::rendering::RENDERING_MAGIC.len() + 8;
-        statement[at..at + 4].copy_from_slice(&abi.to_le_bytes());
-        assert_eq!(
-            load_dropped::<Hook>(&metadata_image(), &statement, bind(&d))
-                .map(|_| ())
-                .err(),
-            Some(LoadError::ManifestKindAbi { stated: abi, host })
+const URL: &str = "http://127.0.0.1:9100/hook";
+const BAG: &[u8] = br#"{"url":"http://127.0.0.1:9100/hook"}"#;
+
+/// A target that answers every post with an abstain.
+fn target() -> FakeNeeds {
+    let mut needs = FakeNeeds::new();
+    for _ in 0..32 {
+        needs.fetch(
+            "POST",
+            URL,
+            200,
+            &[("content-type", b"application/json")],
+            b"{}",
         );
     }
+    needs
 }
 
 #[test]
-fn the_actual_kind_layout_is_checked_under_honest_and_own_rows() {
-    use busbar_contract::abi::sdk::door::RawDoorFn;
-    use busbar_plugin_loader::dispatch::LoadError;
-    let kind = busbar_contract::abi::mechanism::KindCode::Hook;
-    let host = kind.layout_fingerprint();
-    assert_eq!(busbar_hook_webrequest::door().parts().layout, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let honest = LinkedRow::of(busbar_hook_webrequest::door).unwrap();
-    let _ = load_linked::<Hook>(&honest, bind(&d)).unwrap();
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d)).unwrap();
-    for (door, stated) in [
-        (metadata_door::<2> as RawDoorFn, host ^ 1),
-        (metadata_door::<3>, 0),
-    ] {
-        let refusal = busbar_plugin_loader::dispatch::load::rendering_of_raw(door)
-            .expect_err("pack refuses incompatible layout");
-        let LoadError::KindLayout {
-            kind: named,
-            stated: said,
-            host: read,
-            ..
-        } = &refusal
-        else {
-            panic!("{refusal:?}")
-        };
-        assert_eq!((*named, *said, *read), (kind, stated, host));
-        assert!(refusal
-            .to_string()
-            .contains("rebuild against this busbar-contract"));
-        let row = LinkedRow {
-            statement: honest.statement.clone(),
-            door,
-        };
-        assert_eq!(
-            load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-            Some(refusal.clone())
-        );
-        assert_eq!(
-            LinkedRow::of_raw(door)
-                .and_then(|row| load_linked::<Hook>(&row, bind(&d)).map(|_| ()))
-                .err(),
-            Some(refusal)
-        );
+fn the_hook_suite_passes() {
+    suites::hook(&PLUGIN, BAG, target());
+}
+
+/// The url as a Basic credential: the header carries it, the FETCH url does not.
+#[test]
+fn the_hook_suite_passes_with_a_credential_in_the_url() {
+    let mut needs = FakeNeeds::new();
+    for _ in 0..32 {
+        needs.fetch("POST", URL, 200, &[], b"{}");
     }
+    suites::hook(
+        &PLUGIN,
+        br#"{"url":"http://user:pw@127.0.0.1:9100/hook"}"#,
+        needs,
+    );
 }
 
+/// A 1.x bag converts on `open`: `timeout_ms` leaves the bag and becomes `limits.timeout_ms`, clamped.
 #[test]
-fn the_actual_statement_matches_each_row_manifest_and_restated_version() {
-    use busbar_plugin_loader::dispatch::LoadError;
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
+fn a_1_x_timeout_becomes_a_core_limit() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"url":"http://127.0.0.1:9100/hook","timeout_ms":250}"#,
+        target(),
+        MigrateExpect::Settled {
+            config: Some(BAG),
+            core_cfg: &[(core_cfg::LIMITS, "", br#"{"timeout_ms":250}"#)],
+        },
     );
-    let honest = LinkedRow::of(busbar_hook_webrequest::door).unwrap();
-    let _ = load_linked::<Hook>(&honest, bind(&d)).unwrap();
-    let _ = load_dropped::<Hook>(&metadata_image(), &honest.statement, bind(&d)).unwrap();
-    let mut changed = honest.statement.clone();
-    let version = busbar_contract::abi::mechanism::rendering::read(&changed)
-        .unwrap()
-        .version;
-    let at = changed
-        .windows(version.len())
-        .position(|bytes| bytes == version.as_bytes())
-        .unwrap();
-    changed[at + version.len() - 1] ^= 1;
-    let read = busbar_contract::abi::mechanism::rendering::read(&changed)
-        .expect("metadata mismatch must remain a valid rendering");
-    assert_ne!(read.version, version);
-    let row = LinkedRow {
-        statement: changed.clone(),
-        door: honest.door,
-    };
-    assert_eq!(
-        load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-        Some(LoadError::StatementMismatch)
-    );
-    assert_eq!(
-        load_dropped::<Hook>(&metadata_image(), &changed, bind(&d))
-            .map(|_| ())
-            .err(),
-        Some(LoadError::StatementMismatch)
-    );
-    let row = LinkedRow {
-        statement: honest.statement,
-        door: metadata_door::<4>,
-    };
-    assert_eq!(
-        load_linked::<Hook>(&row, bind(&d)).map(|_| ()).err(),
-        Some(LoadError::StatementMismatch)
+    suites::migrate(
+        &PLUGIN,
+        br#"{"url":"http://127.0.0.1:9100/hook","timeout_ms":60000}"#,
+        target(),
+        MigrateExpect::Settled {
+            config: Some(BAG),
+            core_cfg: &[(core_cfg::LIMITS, "", br#"{"timeout_ms":5000}"#)],
+        },
     );
 }
 
-fn other_kind_is_refused<K: busbar_plugin_loader::dispatch::Kind>() {
-    use busbar_plugin_loader::dispatch::LoadError;
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let row = LinkedRow::of(busbar_hook_webrequest::door).unwrap();
-    let want = LoadError::ManifestKind {
-        stated: busbar_contract::abi::mechanism::KindCode::Hook,
-        want: K::CODE,
-    };
-    assert_eq!(
-        load_linked::<K>(&row, bind(&d)).map(|_| ()).err(),
-        Some(want.clone())
-    );
-    assert_eq!(
-        load_dropped::<K>(&metadata_image(), &row.statement, bind(&d))
-            .map(|_| ())
-            .err(),
-        Some(want)
-    );
-}
-
+/// A current bag is canonical already: nothing is written back.
 #[test]
-fn the_actual_image_is_refused_as_every_other_kind_through_both_origins() {
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::auth::Auth>();
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::export::Export>();
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::secret::Secret>();
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::plane::Plane>();
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4>();
-    other_kind_is_refused::<busbar_plugin_loader::dispatch::kinds::transport::Transport>();
+fn a_current_bag_settles_nothing() {
+    suites::migrate(
+        &PLUGIN,
+        BAG,
+        target(),
+        MigrateExpect::Settled {
+            config: None,
+            core_cfg: &[],
+        },
+    );
 }
 
+/// A bag without a usable url is refused, as 1.5.5 refused it.
 #[test]
-fn the_actual_dropped_image_is_physically_distinct_from_the_linked_image() {
-    let (door, ops) =
-        busbar_plugin_loader::dispatch::load::door_addresses_of_library(&metadata_image())
-            .unwrap()
-            .unwrap();
-    let linked = busbar_hook_webrequest::door();
-    assert_ne!(door, std::ptr::from_ref(linked) as usize);
-    assert_ne!(ops, linked.parts().ops as usize);
-}
-
-#[test]
-fn declared_needs_and_requested_profile_match_the_actual_images() {
-    assert!(!(cfg!(debug_assertions) && std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some()));
-    let declared: serde_json::Value =
-        serde_json::from_str(include_str!("../../hook-webrequest/declares.json")).unwrap();
-    assert_eq!(declared["needs"], serde_json::json!(["http"]));
-    let own = LinkedRow::of(busbar_hook_webrequest::door).unwrap();
-    let image = busbar_plugin_loader::dispatch::rendering_of_library(&metadata_image())
-        .unwrap()
-        .unwrap();
-    assert_eq!(own.statement, image);
-    for bytes in [own.statement, image] {
-        let read = busbar_contract::abi::mechanism::rendering::read(&bytes).unwrap();
-        let mut needs: Vec<_> = read
-            .needs
-            .iter()
-            .map(|need| need.transport.as_str())
-            .filter(|name| !name.is_empty())
-            .collect();
-        needs.sort();
-        needs.dedup();
-        assert_eq!(needs, ["http"]);
-    }
+fn a_bag_without_a_url_is_refused() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"timeout_ms":250}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Refused(R_CONFIG),
+    );
 }

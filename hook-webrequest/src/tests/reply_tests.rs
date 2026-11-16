@@ -1,221 +1,220 @@
-use crate::reply::*;
-use serde_json::json;
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
 
-fn ok(body: &[u8]) -> Result<serde_json::Value, String> {
-    interpret(200, None, body)
+//! The reply rules: the status rule, the caps, and what the target's JSON means as a verdict.
+
+use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
+use busbar_plugin_abi::records::Records;
+
+use crate::reply::*;
+
+fn json(text: &str) -> sonic_rs::Value {
+    sonic_rs::from_str(text).unwrap()
+}
+
+fn ok(body: &[u8]) -> Result<sonic_rs::Value, Failure> {
+    interpret(200, body)
 }
 
 #[test]
-fn a_reply_is_the_body_parsed_verbatim() {
-    assert_eq!(ok(br#"{"abstain":1}"#).unwrap(), json!({"abstain": 1}));
-    assert_eq!(ok(br#"{"order":[1,0]}"#).unwrap(), json!({"order": [1, 0]}));
+fn a_reply_is_the_body_parsed() {
+    assert!(ok(br#"{"abstain":true}"#).is_ok());
+    assert!(ok(br#"{"order":[1,0]}"#).is_ok());
 }
 
 #[test]
 fn error_statuses_are_failures_and_redirects_are_not_followed() {
     assert_eq!(
-        interpret(404, None, b"{}").unwrap_err(),
+        interpret(404, b"{}").unwrap_err(),
         "webrequest: target returned an error status: HTTP status client error (404 Not Found)"
     );
     assert_eq!(
-        interpret(503, None, b"{}").unwrap_err(),
+        interpret(503, b"{}").unwrap_err(),
         "webrequest: target returned an error status: HTTP status server error (503 Service Unavailable)"
     );
-
     for code in [300, 301, 302, 307, 399] {
-        let text = interpret(code, None, b"{}").unwrap_err();
+        let text = interpret(code, b"{}").unwrap_err();
         assert!(
             text.contains("redirect")
                 && text.contains("not followed")
                 && text.contains(&code.to_string()),
             "{text}"
         );
-        assert!(!text.contains("invalid JSON"), "{text}");
     }
-
     assert_eq!(
-        interpret(204, None, b"").unwrap_err(),
+        interpret(204, b"").unwrap_err(),
         "webrequest: empty reply (HTTP status 204)"
     );
-
     assert_eq!(
-        interpret(200, None, b"").unwrap_err(),
+        interpret(200, b"").unwrap_err(),
         "webrequest: empty reply (HTTP status 200)"
     );
-    assert_eq!(
-        interpret(202, None, b"").unwrap_err(),
-        "webrequest: empty reply (HTTP status 202)"
-    );
-    assert!(interpret(200, None, b"  ").is_err());
-
-    assert_eq!(
-        interpret(418, Some("I'm A Teapot Custom"), b"{}").unwrap_err(),
-        "webrequest: target returned an error status: HTTP status client error (418 I'm A Teapot Custom)"
-    );
-    assert_eq!(
-        interpret(404, Some(""), b"{}").unwrap_err(),
-        interpret(404, None, b"{}").unwrap_err()
-    );
-
-    assert!(interpret(599, None, b"")
+    assert!(interpret(200, b"not json")
         .unwrap_err()
-        .contains("server error"));
+        .contains("invalid JSON reply"));
+    assert!(interpret(99, b"{}").is_err());
 }
 
 #[test]
-fn only_2xx_responses_can_carry_a_verdict() {
-    for status in [100, 101, 199, 600, 699, 999] {
-        for body in [
-            &b"{}"[..],
-            &br#"{"reject":{"status":403,"message":"no"}}"#[..],
-            &br#"{"rewrite":{"messages":[{"role":"user","content":"changed"}]}}"#[..],
-        ] {
-            assert_eq!(
-                interpret(status, Some("Custom"), body),
-                Err(non_success_status(status))
-            );
-        }
-        assert_eq!(delivered(status, None), Err(non_success_status(status)));
+fn a_tap_is_delivered_by_any_2xx_or_3xx() {
+    for code in [200, 204, 301, 399] {
+        assert!(delivered(code).is_ok(), "{code}");
     }
-    for status in [200, 201, 299] {
-        assert_eq!(interpret(status, None, b"{}"), Ok(json!({})));
+    for code in [100, 400, 404, 500, 599] {
+        assert!(delivered(code).is_err(), "{code}");
     }
 }
 
 #[test]
-fn the_cap_is_exact() {
-    let mut body = vec![b' '; MAX_REPLY_BYTES - 2];
-    body.extend_from_slice(b"{}");
-    assert_eq!(ok(&body).unwrap(), json!({}));
-    body.push(b' ');
-    assert_eq!(ok(&body).unwrap_err(), cap_exceeded());
-    assert_eq!(
-        cap_exceeded(),
-        "webrequest: response exceeded 65536 byte cap"
-    );
+fn the_body_cap_and_the_depth_guard_refuse_before_parsing() {
+    let big = vec![b' '; MAX_REPLY_BYTES + 1];
+    assert_eq!(interpret(200, &big).unwrap_err(), cap_exceeded());
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert!(interpret(200, deep.as_bytes())
+        .unwrap_err()
+        .contains("max nesting depth"));
+    assert!(exceeds_max_depth(b"[[[1]]]", 2));
+    assert!(!exceeds_max_depth(br#"["[[[[", "]]]]"]"#, 2));
 }
 
 #[test]
-fn depth_and_parse_errors_are_length_only() {
-    let deep = format!(
-        "{}{}",
-        "[".repeat(MAX_REPLY_DEPTH + 1),
-        "]".repeat(MAX_REPLY_DEPTH + 1)
+fn decisions_lower_as_1_5_5_lowered_them() {
+    assert_eq!(lower_decision(&json("{}")), Ok(Decision::Abstain));
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":true}"#)),
+        Ok(Decision::Abstain)
     );
     assert_eq!(
-        parse_reply(deep.as_bytes()).unwrap_err(),
-        format!(
-            "webrequest: reply exceeded max nesting depth ({} bytes)",
-            deep.len()
-        )
+        lower_decision(&json(r#"{"order":[2,0]}"#)),
+        Ok(Decision::Prefer(vec![2, 0]))
     );
+    assert_eq!(
+        lower_decision(&json(r#"{"prioritize":[1]}"#)),
+        Ok(Decision::Prioritize(vec![1]))
+    );
+    assert_eq!(
+        lower_decision(&json(r#"{"restrict":{"tags_any":[" a ","","b"]}}"#)),
+        Ok(Decision::Restrict(vec!["a".into(), "b".into()]))
+    );
+    // A reject takes precedence over everything, and an out-of-range status is no status.
+    assert_eq!(
+        lower_decision(&json(
+            r#"{"reject":{"status":429,"message":"no"},"order":[0]}"#
+        )),
+        Ok(Decision::Reject {
+            status: Some(429),
+            message: "no".into()
+        })
+    );
+    assert_eq!(
+        lower_decision(&json(r#"{"reject":{"status":70000}}"#)),
+        Ok(Decision::Reject {
+            status: None,
+            message: String::new()
+        })
+    );
+    // Explicit false or null is no verb.
+    assert_eq!(
+        lower_decision(&json(r#"{"reject":false,"restrict":null}"#)),
+        Ok(Decision::Abstain)
+    );
+    for bad in [
+        "[]",
+        r#"{"order":"x"}"#,
+        r#"{"order":[-1]}"#,
+        r#"{"order":[0],"prioritize":[1]}"#,
+        r#"{"abstain":1}"#,
+        r#"{"restrict":{}}"#,
+        r#"{"restrict":{"tags_any":[1]}}"#,
+        "{\"restrict\":{\"tags_any\":[\"a\\u0000b\"]}}",
+    ] {
+        assert!(lower_decision(&json(bad)).is_err(), "{bad}");
+    }
+}
 
-    let nested = |n: usize| format!(r#"{{"order":{}{}}}"#, "[".repeat(n), "]".repeat(n));
-    assert!(parse_reply(nested(MAX_REPLY_DEPTH - 2).as_bytes()).is_ok());
-    assert!(parse_reply(nested(MAX_REPLY_DEPTH - 1).as_bytes()).is_err());
-    assert!(!exceeds_max_depth(
-        nested(MAX_REPLY_DEPTH - 1).as_bytes(),
-        MAX_REPLY_DEPTH
+#[test]
+fn rewrites_lower_as_1_5_5_lowered_them() {
+    assert_eq!(lower_rewrite(&json("{}")), Ok(Rewrite::Abstain));
+    assert_eq!(
+        lower_rewrite(&json(r#"{"rewrite":{"messages":[]}}"#)),
+        Ok(Rewrite::Abstain)
+    );
+    assert!(matches!(
+        lower_rewrite(&json(
+            r#"{"rewrite":{"messages":[{"role":"user","content":"hi"}]}}"#
+        )),
+        Ok(Rewrite::Rewrite(_))
     ));
-    assert!(exceeds_max_depth(
-        nested(MAX_REPLY_DEPTH).as_bytes(),
-        MAX_REPLY_DEPTH
-    ));
-    let echo = br#"{"secret prompt": "#;
-    let err = parse_reply(echo).unwrap_err();
     assert_eq!(
-        err,
-        format!("webrequest: invalid JSON reply ({} bytes)", echo.len())
+        lower_rewrite(&json(r#"{"reject":{"status":451,"message":"m"}}"#)),
+        Ok(Rewrite::Reject {
+            status: Some(451),
+            message: "m".into()
+        })
     );
-    assert!(!err.contains("secret"));
-
-    assert!(!exceeds_max_depth(
-        format!("\"{}\"", "[".repeat(500)).as_bytes(),
-        1
-    ));
-    assert!(!exceeds_max_depth(br#"["\"[[[[", "x"]"#, 2));
-}
-
-#[test]
-fn a_failure_means_a_different_thing_per_op() {
-    let fail: Result<serde_json::Value, String> = Err("webrequest: request failed".into());
-
-    assert_eq!(
-        decide(fail.clone()),
-        Err("webrequest: request failed".to_string())
-    );
-    assert_eq!(
-        transform(fail.clone()),
-        Err("webrequest: request failed".to_string())
-    );
-
-    assert_eq!(decide(Ok(json!({}))), Ok(json!({})));
-    assert_eq!(decide(Ok(json!({"order":[0]}))), Ok(json!({"order":[0]})));
-    assert_eq!(
-        transform(Ok(json!({"reject":"x"}))),
-        Ok(json!({"reject":"x"}))
-    );
-
-    notify(fail);
-}
-
-#[test]
-fn the_remote_reason_phrase_is_capped_and_escaped() {
-    let text = interpret(500, Some("Oops\r\n\x1b[31mwebrequest: forged"), b"").unwrap_err();
-    assert!(
-        !text.contains('\n') && !text.contains('\r') && !text.contains('\x1b'),
-        "{text:?}"
-    );
-    assert!(
-        text.contains(r"500 Oops\r\n\u{1b}[31mwebrequest: forged"),
-        "{text}"
-    );
-
-    let long = "x".repeat(5000);
-    let text = interpret(500, Some(&long), b"").unwrap_err();
-    assert!(text.len() < 300, "{} bytes", text.len());
-    assert!(
-        text.contains(&format!("500 {}\u{2026})", "x".repeat(128))),
-        "{text}"
-    );
-
-    let exact = "y".repeat(128);
-    assert!(interpret(500, Some(&exact), b"")
-        .unwrap_err()
-        .ends_with(&format!("500 {exact})")));
-    assert!(interpret(418, Some("I'm a teapot"), b"")
-        .unwrap_err()
-        .contains("418 I'm a teapot)"));
-}
-
-#[test]
-fn a_notify_is_delivered_by_any_2xx_or_3xx_without_reading_the_body() {
-    for code in [200, 204, 299, 301, 302, 399] {
-        assert_eq!(delivered(code, None), Ok(()), "{code}");
+    for bad in [
+        "[]",
+        r#"{"rewrite":{}}"#,
+        r#"{"rewrite":{"messages":3}}"#,
+        r#"{"abstain":"x"}"#,
+    ] {
+        assert!(lower_rewrite(&json(bad)).is_err(), "{bad}");
     }
-    assert!(delivered(404, None).unwrap_err().contains("404"));
-    assert!(delivered(503, Some("Busy"))
-        .unwrap_err()
-        .contains("503 Busy"));
 }
 
-/// A status that is no three-digit HTTP code (the exchange reports one that fits no `u16` as 0)
-/// fails every op rather than reading the body as a reply, so the pool's `on_error` applies.
+fn verdict_of(reply: &busbar_plugin_abi::records::Reply) -> Verdict {
+    Records::new(reply.as_bytes())
+        .map(|r| r.unwrap())
+        .find(|r| r.tag == htag::VERDICT)
+        .expect("a VERDICT record")
+        .pod::<Verdict>()
+        .unwrap()
+}
+
 #[test]
-fn a_status_that_is_no_http_code_fails_every_op() {
-    for status in [0, 1, 99, 1000, 4242, u16::MAX] {
-        let decided = interpret(status, None, b"{}").unwrap_err();
-        assert!(
-            decided.contains("no valid HTTP status"),
-            "{status}: {decided}"
-        );
-        assert!(
-            interpret(status, None, br#"{"abstain":true}"#).is_err(),
-            "{status}"
-        );
-        assert!(delivered(status, None).is_err(), "{status}");
-    }
-    assert!(interpret(100, None, b"{}").is_err());
-    assert!(interpret(999, None, b"{}").is_err());
-    assert!(delivered(999, None).is_err());
+fn answers_carry_the_verdict_and_its_data() {
+    let v = verdict_of(&abstain().unwrap());
+    assert_eq!((v.verb, v.reject_status), (hook::VERB_ABSTAIN, 0));
+
+    let reply = decision_answer(&Decision::Prefer(vec![2, 0])).unwrap();
+    assert_eq!(verdict_of(&reply).verb, hook::VERB_PREFER);
+    let order = Records::new(reply.as_bytes())
+        .map(|r| r.unwrap())
+        .find(|r| r.tag == htag::ORDER)
+        .unwrap();
+    assert_eq!(order.body, [2, 0, 0, 0, 0, 0, 0, 0]);
+
+    // An empty order is an abstain.
+    assert_eq!(
+        verdict_of(&decision_answer(&Decision::Prefer(vec![])).unwrap()).verb,
+        hook::VERB_ABSTAIN
+    );
+
+    let reply = decision_answer(&Decision::Reject {
+        status: Some(429),
+        message: "slow".into(),
+    })
+    .unwrap();
+    let v = verdict_of(&reply);
+    assert_eq!((v.verb, v.reject_status), (hook::VERB_REJECT, 429));
+    let message = Records::new(reply.as_bytes())
+        .map(|r| r.unwrap())
+        .find(|r| r.tag == htag::MESSAGE)
+        .unwrap();
+    assert_eq!(message.text().unwrap(), "slow");
+
+    let reply = decision_answer(&Decision::Restrict(vec!["a".into(), "b".into()])).unwrap();
+    assert_eq!(verdict_of(&reply).verb, hook::VERB_RESTRICT);
+    let tags: Vec<_> = Records::new(reply.as_bytes())
+        .map(|r| r.unwrap())
+        .filter(|r| r.tag == htag::RESTRICT)
+        .map(|r| r.text().unwrap().to_owned())
+        .collect();
+    assert_eq!(tags, ["a", "b"]);
+
+    let reply = rewrite_answer(&Rewrite::Rewrite(b"{\"messages\":[]}".to_vec())).unwrap();
+    assert_eq!(verdict_of(&reply).verb, hook::VERB_REWRITE);
+    assert!(Records::new(reply.as_bytes())
+        .map(|r| r.unwrap())
+        .any(|r| r.tag == htag::REWRITE));
 }

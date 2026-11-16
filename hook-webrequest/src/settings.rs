@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The settings document, its validation, and this plugin's `migrate` module (IF §47: the plugin's migration is
+//! its `open`; this module is reachable only from `open`, `check` and `settled`).
+//!
+//! The current shape is `{"url": "<http(s) url>"}`. The 1.x shape also carried `timeout_ms`, which is an
+//! operator limit now: `open` moves it to core's `limits.timeout_ms` (CORE_CFG LIMITS, clamped to `[1, 5000]`,
+//! the 1.5.5 range) and returns the bag without it as the canonical CONFIG. A bag without the key is canonical:
+//! nothing is converted and nothing is written back.
+
+use base64::Engine as _;
+use percent_encoding::percent_decode;
+use sonic_rs::JsonValueTrait as _;
+use url::Position;
+use zeroize::Zeroizing;
+
+use crate::json;
+use crate::{ALIAS, TIMEOUT_CLAMPED};
+
+/// The upper bound the 1.x `timeout_ms` was clamped to: the engine's reference hook budget.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 5_000;
+
+/// The settings keys this plugin reads. Any other key is ignored (refusing it would break existing documents),
+/// and never silently: `open` logs it.
+const KEYS: [&str; 2] = ["url", "timeout_ms"];
+
+/// Where a request goes: the URL as FETCHed (userinfo and fragment removed) and the Basic credential the
+/// userinfo became. Both are wiped when the target drops.
+pub(crate) struct Target {
+    /// The URL the FETCH names, and `check` states as its endpoint.
+    pub(crate) url: Zeroizing<String>,
+    /// `Basic base64(user:pass)`, present for a non-empty username or a present password.
+    pub(crate) authorization: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for Target {
+    /// Never the url or the credential: they can carry both.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Target { .. }")
+    }
+}
+
+/// What `settled` writes back after `open` converted an older bag.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Converted {
+    /// The canonical bag: every key but `timeout_ms`, in the operator's order.
+    pub(crate) config: String,
+    /// The core `limits` fragment the key became (`{"timeout_ms": n}`), `None` for a `null` timeout.
+    pub(crate) limits: Option<String>,
+}
+
+/// A line `open` logs: the plugin's error number (0 = none) and its text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Warning {
+    pub(crate) error: u16,
+    pub(crate) text: String,
+}
+
+/// One validated settings document.
+pub(crate) struct Loaded {
+    pub(crate) target: Target,
+    pub(crate) converted: Option<Converted>,
+    pub(crate) warnings: Vec<Warning>,
+}
+
+/// The `timeout_ms` as the operator wrote it.
+enum Timeout {
+    Absent,
+    Null,
+    Ms(u64),
+}
+
+/// Validate `bytes` (any shape this plugin accepts) and convert an older one.
+///
+/// # Errors
+/// The refusal text, in this plugin's words, never the url.
+pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
+    if text.trim().is_empty() {
+        return Err(format!("{ALIAS}: settings.url is required"));
+    }
+    if !text.trim_start().starts_with('{') {
+        return Err(format!(
+            "{ALIAS}: invalid plugin config: settings must be a JSON object"
+        ));
+    }
+    let value: sonic_rs::Value =
+        sonic_rs::from_str(text).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{ALIAS}: invalid plugin config: settings must be a JSON object"))?;
+
+    let mut url: Option<String> = None;
+    let mut timeout = Timeout::Absent;
+    let (mut url_seen, mut timeout_seen) = (false, false);
+    // Every key but `timeout_ms`, as written: the canonical bag if the timeout converts.
+    let mut kept: Vec<(&str, String)> = Vec::new();
+    let mut unknown: Vec<&str> = Vec::new();
+    for (key, member) in object.iter() {
+        match key {
+            "url" => {
+                if std::mem::replace(&mut url_seen, true) {
+                    return Err(shape_refused());
+                }
+                let Some(text) = member.as_str() else {
+                    return Err(shape_refused());
+                };
+                url = Some(text.to_owned());
+                kept.push((key, text_of(member)?));
+            }
+            "timeout_ms" => {
+                if std::mem::replace(&mut timeout_seen, true) {
+                    return Err(shape_refused());
+                }
+                timeout = if member.is_null() {
+                    Timeout::Null
+                } else {
+                    Timeout::Ms(member.as_u64().ok_or_else(shape_refused)?)
+                };
+            }
+            other => {
+                unknown.push(other);
+                kept.push((key, text_of(member)?));
+            }
+        }
+    }
+    let url = url.ok_or_else(|| format!("{ALIAS}: settings.url is required"))?;
+    let target = target(&url)?;
+
+    let mut warnings = Vec::new();
+    unknown.sort_unstable();
+    unknown.dedup();
+    for key in unknown {
+        warnings.push(Warning {
+            error: 0,
+            text: format!(
+                "{ALIAS}: ignoring unknown setting '{}' (the settings are {KEYS:?})",
+                key.escape_debug()
+            ),
+        });
+    }
+    let converted = match timeout {
+        Timeout::Absent => None,
+        Timeout::Null => Some(Converted {
+            config: bag(&kept),
+            limits: None,
+        }),
+        Timeout::Ms(ms) => {
+            let clamped = ms.clamp(1, MAX_TIMEOUT_MS);
+            if clamped != ms {
+                warnings.push(Warning {
+                    error: TIMEOUT_CLAMPED,
+                    text: format!(
+                        "{ALIAS}: settings.timeout_ms {ms} is outside [1, {MAX_TIMEOUT_MS}] and is clamped to {clamped}"
+                    ),
+                });
+            }
+            Some(Converted {
+                config: bag(&kept),
+                limits: Some(format!("{{\"timeout_ms\":{clamped}}}")),
+            })
+        }
+    };
+    Ok(Loaded {
+        target,
+        converted,
+        warnings,
+    })
+}
+
+fn shape_refused() -> String {
+    format!(
+        "{ALIAS}: invalid plugin config: settings.url must be a string; settings.timeout_ms must be a non-negative integer or null; each may be given at most once"
+    )
+}
+
+fn text_of(member: &sonic_rs::Value) -> Result<String, String> {
+    sonic_rs::to_string(member).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))
+}
+
+/// `{"k":v,..}` over the kept members.
+fn bag(kept: &[(&str, String)]) -> String {
+    let mut out = vec![b'{'];
+    for (i, (key, member)) in kept.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        json::string(&mut out, key);
+        out.push(b':');
+        out.extend_from_slice(member.as_bytes());
+    }
+    out.push(b'}');
+    // Every part is UTF-8.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The target for the operator's url text: syntax, scheme, credential ambiguity and the Basic credential.
+/// Where the URL may point (loopback, private, metadata hosts; plaintext) is core's judgement of the endpoint
+/// `check` states, never this plugin's.
+///
+/// # Errors
+/// The refusal text, which echoes nothing of the url but its scheme.
+pub(crate) fn target(raw: &str) -> Result<Target, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{ALIAS}: settings.url is required"));
+    }
+    let parsed = url::Url::parse(raw);
+    let shown = scheme_echo(raw, parsed.is_ok());
+    if let Some(refusal) = ambiguous(raw, parsed.as_ref().ok(), &shown) {
+        return Err(refusal);
+    }
+    let mut url = parsed.map_err(|e| format!("{ALIAS}: settings.url is not a valid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "{ALIAS}: settings.url must be an http:// or https:// URL (got '{shown}')"
+        ));
+    }
+    if url.host().is_none() {
+        return Err(format!(
+            "{ALIAS}: settings.url names no host (got '{shown}')"
+        ));
+    }
+    if url
+        .username()
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"%3a"))
+    {
+        return Err(format!(
+            "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
+        ));
+    }
+    let authorization = basic_authorization(&url)?;
+    // The FETCH carries the credential as a header, never in the URL, and the fragment never goes on the wire.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    Ok(Target {
+        url: Zeroizing::new(url.into()),
+        authorization,
+    })
+}
+
+/// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo; a header for a non-empty username or a
+/// present password.
+fn basic_authorization(url: &url::Url) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let (user, pass) = (url.username(), url.password());
+    if user.is_empty() && pass.is_none() {
+        return Ok(None);
+    }
+    let invalid = || {
+        format!(
+            "{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"
+        )
+    };
+    let user: Zeroizing<Vec<u8>> = Zeroizing::new(percent_decode(user.as_bytes()).collect());
+    let pass: Zeroizing<Vec<u8>> =
+        Zeroizing::new(percent_decode(pass.unwrap_or("").as_bytes()).collect());
+    if std::str::from_utf8(&user).is_err() || std::str::from_utf8(&pass).is_err() {
+        return Err(invalid());
+    }
+    let mut pair: Zeroizing<Vec<u8>> =
+        Zeroizing::new(Vec::with_capacity(user.len() + pass.len() + 1));
+    pair.extend_from_slice(&user);
+    pair.push(b':');
+    pair.extend_from_slice(&pass);
+    let mut header = Vec::with_capacity(6 + pair.len().div_ceil(3) * 4);
+    header.extend_from_slice(b"Basic ");
+    header.extend_from_slice(
+        base64::engine::general_purpose::STANDARD
+            .encode(&*pair)
+            .as_bytes(),
+    );
+    Ok(Some(Zeroizing::new(header)))
+}
+
+/// The ambiguous-URL refusal: an `@` after the host (`https://tok/en@hooks.example/x`), a credential holding an
+/// unescaped `/`, `?` or `#`, which a parser reads as host `tok` and a path, so the credential would be dialled as
+/// a host. An `@` meant for the path is written `%40`. A url that does not parse and holds an `@` anywhere is
+/// refused the same way. Echoes nothing of the text but its scheme.
+fn ambiguous(raw: &str, parsed: Option<&url::Url>, shown: &str) -> Option<String> {
+    let from_path = match parsed {
+        Some(url) => &url[Position::BeforePath..],
+        None => raw,
+    };
+    from_path.contains('@').then(|| {
+        format!(
+            "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{shown}'); write an '@' meant for the path as %40"
+        )
+    })
+}
+
+/// The scheme `raw` starts with when it is `http` or `https`, as `scheme://***` (parsed) or `scheme:***`;
+/// `***` otherwise (a schemeless `admin:secret@host` parses with scheme `admin`, which is credential).
+fn scheme_echo(raw: &str, parsed: bool) -> String {
+    let scheme = raw.split_once(':').map_or("", |(scheme, _)| scheme);
+    let scheme = if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return "***".to_owned();
+    };
+    if parsed {
+        format!("{scheme}://***")
+    } else {
+        format!("{scheme}:***")
+    }
+}
