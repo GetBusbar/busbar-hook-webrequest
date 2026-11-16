@@ -6,6 +6,8 @@
 //! suites run the linked `PLUGIN` and, in CI, the release cdylib `BUSBAR_PLUGIN_CDYLIB` names, built in its own
 //! step with no dev units. The one thing this plugin asks of the host is a FETCH of the configured url, which
 //! `FakeNeeds` answers; `check` states that url as the endpoint the suite holds the Need to.
+//! The url is https: core no longer exempts loopback plaintext (BUSBAR-3160) and the suite config states no
+//! `insecure_transport` acceptance.
 
 use busbar_hook_webrequest_plugin::PLUGIN;
 use busbar_plugin_abi::fail::refused::R_CONFIG;
@@ -13,8 +15,8 @@ use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect};
 
-const URL: &str = "http://127.0.0.1:9100/hook";
-const BAG: &[u8] = br#"{"url":"http://127.0.0.1:9100/hook"}"#;
+const URL: &str = "https://hooks.example/hook";
+const BAG: &[u8] = br#"{"url":"https://hooks.example/hook"}"#;
 
 /// A target that answers every post with an abstain.
 fn target() -> FakeNeeds {
@@ -45,7 +47,7 @@ fn the_hook_suite_passes_with_a_credential_in_the_url() {
     }
     suites::hook(
         &PLUGIN,
-        br#"{"url":"http://user:pw@127.0.0.1:9100/hook"}"#,
+        br#"{"url":"https://user:pw@hooks.example/hook"}"#,
         needs,
     );
 }
@@ -55,7 +57,7 @@ fn the_hook_suite_passes_with_a_credential_in_the_url() {
 fn a_1_x_timeout_becomes_a_core_limit() {
     suites::migrate(
         &PLUGIN,
-        br#"{"url":"http://127.0.0.1:9100/hook","timeout_ms":250}"#,
+        br#"{"url":"https://hooks.example/hook","timeout_ms":250}"#,
         target(),
         MigrateExpect::Settled {
             config: Some(BAG),
@@ -64,7 +66,7 @@ fn a_1_x_timeout_becomes_a_core_limit() {
     );
     suites::migrate(
         &PLUGIN,
-        br#"{"url":"http://127.0.0.1:9100/hook","timeout_ms":60000}"#,
+        br#"{"url":"https://hooks.example/hook","timeout_ms":60000}"#,
         target(),
         MigrateExpect::Settled {
             config: Some(BAG),
