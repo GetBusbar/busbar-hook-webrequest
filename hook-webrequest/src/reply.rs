@@ -335,8 +335,12 @@ pub(crate) fn decision_answer(decision: &Decision) -> Result<Reply, Full> {
 
 fn ordered(verb: u32, order: &[u32]) -> Result<Reply, Full> {
     let mut reply = head(verb, 0)?;
-    let bytes: Vec<u8> = order.iter().flat_map(|i| i.to_le_bytes()).collect();
-    reply.put(htag::ORDER, &bytes)?;
+    reply.put_u32s(htag::ORDER, |words| {
+        for index in order {
+            words.push(*index)?;
+        }
+        Ok(())
+    })?;
     Ok(reply)
 }
 
