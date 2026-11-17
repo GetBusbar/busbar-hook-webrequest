@@ -105,7 +105,7 @@ fn a_refusal_never_echoes_the_url() {
         "https://tok/en@hooks.example/x",
         "admin:hunter2@h.example",
     ] {
-        let why = target(raw).err().expect("refused");
+        let why = target(raw).expect_err("refused");
         assert!(
             !why.contains("hunter2") && !why.contains("hooks.example"),
             "{why}"
