@@ -128,3 +128,19 @@ fn the_points_map_to_ops() {
     assert_eq!(Op::of(0), None);
     assert_eq!(Op::of(4), None);
 }
+
+/// The POST body remains guarded while FETCH borrows it, without changing the projection's bytes.
+#[test]
+fn projection_bytes_have_shared_sdk_custody() {
+    let v = view(|v| {
+        v.put(
+            tag::CONVERSATION,
+            br#"{"messages":[{"role":"user","content":["a\n",{"text":"b\""}]}]}"#,
+        )
+        .unwrap();
+    });
+    let body: busbar_plugin_abi::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains(r#""messages":[{"role":"user","text":"a\nb\""}]"#));
+    assert!(body.ends_with(r#","op":"transform"}"#));
+}

@@ -138,3 +138,24 @@ fn the_debug_form_of_a_target_shows_nothing() {
     let t = target("https://user:hunter2@h.example/").unwrap();
     assert_eq!(format!("{t:?}"), "Target { .. }");
 }
+
+/// The URL and its Basic value stay in the SDK's guarded owner, including long UTF-8 credentials.
+#[test]
+fn target_bytes_have_shared_sdk_custody() {
+    fn guarded(_: &busbar_plugin_abi::secure::SecureVec) {}
+    let target = target("https://user:p%40ss@h.example/hook?x=1#frag").unwrap();
+    guarded(&target.url);
+    guarded(target.authorization.as_ref().unwrap());
+
+    let password = "é:".repeat(512);
+    let raw = format!("https://user:{password}@h.example/hook#discard");
+    let target = crate::settings::target(&raw).unwrap();
+    let header = target.authorization.unwrap();
+    let expected = format!("user:{password}");
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&header[6..])
+        .unwrap();
+    assert_eq!(decoded, expected.as_bytes());
+    assert_eq!(target.url.as_ref(), b"https://h.example/hook");
+}
