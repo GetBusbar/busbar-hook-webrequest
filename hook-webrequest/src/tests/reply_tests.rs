@@ -143,7 +143,7 @@ fn rewrites_lower_as_1_5_5_lowered_them() {
         lower_rewrite(&json(
             r#"{"rewrite":{"messages":[{"role":"user","content":"hi"}]}}"#
         )),
-        Ok(Rewrite::Rewrite(_))
+        Ok(Rewrite::Replace(_))
     ));
     assert_eq!(
         lower_rewrite(&json(r#"{"reject":{"status":451,"message":"m"}}"#)),
@@ -212,7 +212,7 @@ fn answers_carry_the_verdict_and_its_data() {
         .collect();
     assert_eq!(tags, ["a", "b"]);
 
-    let reply = rewrite_answer(&Rewrite::Rewrite(b"{\"messages\":[]}".to_vec())).unwrap();
+    let reply = rewrite_answer(&Rewrite::Replace(b"{\"messages\":[]}".to_vec())).unwrap();
     assert_eq!(verdict_of(&reply).verb, hook::VERB_REWRITE);
     assert!(Records::new(reply.as_bytes())
         .map(|r| r.unwrap())

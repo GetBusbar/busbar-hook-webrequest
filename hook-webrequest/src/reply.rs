@@ -57,7 +57,7 @@ pub(crate) enum Rewrite {
     /// No change.
     Abstain,
     /// Rewrite the request: the conversation JSON (`{"messages": [..], ..}`).
-    Rewrite(Vec<u8>),
+    Replace(Vec<u8>),
     /// Refuse the request.
     Reject {
         status: Option<u16>,
@@ -288,7 +288,7 @@ pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite, &'static
         return Ok(Rewrite::Abstain);
     }
     sonic_rs::to_vec(rewrite)
-        .map(Rewrite::Rewrite)
+        .map(Rewrite::Replace)
         .map_err(|_| INVALID_REWRITE)
 }
 
@@ -345,7 +345,7 @@ pub(crate) fn rewrite_answer(rewrite: &Rewrite) -> Result<Reply, Full> {
     match rewrite {
         Rewrite::Abstain => abstain(),
         Rewrite::Reject { status, message } => reject(*status, message),
-        Rewrite::Rewrite(body) => {
+        Rewrite::Replace(body) => {
             let mut reply = head(hook::VERB_REWRITE, 0)?;
             reply.put(htag::REWRITE, body)?;
             Ok(reply)
