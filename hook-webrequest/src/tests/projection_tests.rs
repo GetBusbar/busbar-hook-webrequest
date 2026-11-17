@@ -42,7 +42,9 @@ fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
 }
 
 fn text(op: Op, v: &Reply) -> String {
-    String::from_utf8(write(op, v.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"))).unwrap()
+    std::str::from_utf8(&write(op, v.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")))
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
@@ -127,4 +129,42 @@ fn the_points_map_to_ops() {
     assert_eq!(Op::of(hook::POINT_NOTIFY), Some(Op::Notify));
     assert_eq!(Op::of(0), None);
     assert_eq!(Op::of(4), None);
+}
+
+/// The POST body remains guarded while FETCH borrows it, without changing the projection's bytes.
+#[test]
+fn projection_bytes_have_shared_sdk_custody() {
+    let v = view(|v| {
+        v.put(
+            tag::CONVERSATION,
+            br#"{"messages":[{"role":"user","content":["a\n",{"text":"b\""}]}]}"#,
+        )
+        .unwrap();
+    });
+    let body: busbar_plugin_abi::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains(r#""messages":[{"role":"user","text":"a\nb\""}]"#));
+    assert!(body.ends_with(r#","op":"transform"}"#));
+}
+
+/// A failed sink must never produce an apparently successful, truncated JSON string.
+#[test]
+fn json_string_propagates_partial_write_errors() {
+    struct RefuseAfter(usize);
+    impl std::io::Write for RefuseAfter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("injected write refusal"));
+            }
+            let written = self.0.min(bytes.len());
+            self.0 -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for available in [0, 1, 3, 7] {
+        assert!(crate::json::string(&mut RefuseAfter(available), "a\n\u{1}z").is_err());
+    }
 }

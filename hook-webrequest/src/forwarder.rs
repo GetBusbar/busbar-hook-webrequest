@@ -62,7 +62,9 @@ impl Open for Webrequest {
     /// DRY_RUN: every shape `open` accepts, and the one endpoint a FETCH of it will state.
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let loaded = settings::load(config).map_err(refuse)?;
-        ends.fetch(loaded.target.url.as_str(), egress::LOOPBACK_ALLOWED);
+        let url = std::str::from_utf8(&loaded.target.url)
+            .map_err(|_| refuse(format!("{ALIAS}: settings.url is not UTF-8")))?;
+        ends.fetch(url, egress::LOOPBACK_ALLOWED);
         Ok(())
     }
 
@@ -143,7 +145,7 @@ impl Webrequest {
         }
         let request = Fetch {
             method: "POST",
-            url: self.target.url.as_str(),
+            url: std::str::from_utf8(&self.target.url).map_err(|_| NeedErr::Invalid)?,
             headers: &headers,
             body,
             max_body: MAX_REPLY_BYTES as u64,

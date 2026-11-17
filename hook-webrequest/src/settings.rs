@@ -10,10 +10,10 @@
 //! nothing is converted and nothing is written back.
 
 use base64::Engine as _;
+use busbar_plugin_abi::secure::SecureVec;
 use percent_encoding::percent_decode;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 use url::Position;
-use zeroize::Zeroizing;
 
 use crate::json;
 use crate::{ALIAS, TIMEOUT_CLAMPED};
@@ -29,9 +29,9 @@ const KEYS: [&str; 2] = ["url", "timeout_ms"];
 /// userinfo became. Both are wiped when the target drops.
 pub(crate) struct Target {
     /// The URL the FETCH names, and `check` states as its endpoint.
-    pub(crate) url: Zeroizing<String>,
+    pub(crate) url: SecureVec,
     /// `Basic base64(user:pass)`, present for a non-empty username or a present password.
-    pub(crate) authorization: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) authorization: Option<SecureVec>,
 }
 
 impl std::fmt::Debug for Target {
@@ -92,7 +92,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
         .as_object()
         .ok_or_else(|| format!("{ALIAS}: invalid plugin config: settings must be a JSON object"))?;
 
-    let mut url: Option<String> = None;
+    let mut url: Option<&str> = None;
     let mut timeout = Timeout::Absent;
     let (mut url_seen, mut timeout_seen) = (false, false);
     // Every key but `timeout_ms`, as written: the canonical bag if the timeout converts.
@@ -107,7 +107,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 let Some(text) = member.as_str() else {
                     return Err(shape_refused());
                 };
-                url = Some(text.to_owned());
+                url = Some(text);
                 kept.push((key, text_of(member)?));
             }
             "timeout_ms" => {
@@ -127,7 +127,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
         }
     }
     let url = url.ok_or_else(|| format!("{ALIAS}: settings.url is required"))?;
-    let target = target(&url)?;
+    let target = target(url)?;
 
     let mut warnings = Vec::new();
     unknown.sort();
@@ -144,7 +144,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let converted = match timeout {
         Timeout::Absent => None,
         Timeout::Null => Some(Converted {
-            config: bag(&kept),
+            config: bag(&kept)?,
             limits: None,
         }),
         Timeout::Ms(ms) => {
@@ -158,7 +158,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 });
             }
             Some(Converted {
-                config: bag(&kept),
+                config: bag(&kept)?,
                 limits: Some(format!("{{\"timeout_ms\":{clamped}}}")),
             })
         }
@@ -176,24 +176,29 @@ fn shape_refused() -> String {
     )
 }
 
+fn storage_refused() -> String {
+    format!("{ALIAS}: settings storage could not be allocated")
+}
+
+// The canonical serializer remains the existing Sonic String boundary until the shared guarded sink lands.
 fn text_of(member: &sonic_rs::Value) -> Result<String, String> {
     sonic_rs::to_string(member).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))
 }
 
 /// `{"k":v,..}` over the kept members.
-fn bag(kept: &[(&str, String)]) -> String {
+fn bag(kept: &[(&str, String)]) -> Result<String, String> {
     let mut out = vec![b'{'];
     for (i, (key, member)) in kept.iter().enumerate() {
         if i != 0 {
             out.push(b',');
         }
-        json::string(&mut out, key);
+        json::string(&mut out, key).map_err(|_| storage_refused())?;
         out.push(b':');
         out.extend_from_slice(member.as_bytes());
     }
     out.push(b'}');
     // Every part is UTF-8.
-    String::from_utf8(out).unwrap_or_default()
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 /// The target for the operator's url text: syntax, scheme, credential ambiguity and the Basic credential.
@@ -238,42 +243,50 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
     let _ = url.set_password(None);
     url.set_fragment(None);
     Ok(Target {
-        url: Zeroizing::new(url.into()),
+        url: SecureVec::from(url.as_str().as_bytes()),
         authorization,
     })
 }
 
 /// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo; a header for a non-empty username or a
 /// present password.
-fn basic_authorization(url: &url::Url) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
     let (user, pass) = (url.username(), url.password());
     if user.is_empty() && pass.is_none() {
         return Ok(None);
     }
-    let invalid = || {
-        format!(
-            "{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"
-        )
-    };
-    let user: Zeroizing<Vec<u8>> = Zeroizing::new(percent_decode(user.as_bytes()).collect());
-    let pass: Zeroizing<Vec<u8>> =
-        Zeroizing::new(percent_decode(pass.unwrap_or("").as_bytes()).collect());
-    if std::str::from_utf8(&user).is_err() || std::str::from_utf8(&pass).is_err() {
-        return Err(invalid());
+    // Decode into the final guarded pair; no growing Vec or String receives plaintext.
+    let mut pair = SecureVec::with_capacity(
+        user.len()
+            .saturating_add(pass.map_or(0, str::len))
+            .saturating_add(1),
+    )
+    .map_err(|_| storage_refused())?;
+    for byte in percent_decode(user.as_bytes()) {
+        pair.push(byte).map_err(|_| storage_refused())?;
     }
-    let mut pair: Zeroizing<Vec<u8>> =
-        Zeroizing::new(Vec::with_capacity(user.len() + pass.len() + 1));
-    pair.extend_from_slice(&user);
-    pair.push(b':');
-    pair.extend_from_slice(&pass);
-    let mut header = Vec::with_capacity(6 + pair.len().div_ceil(3) * 4);
-    header.extend_from_slice(b"Basic ");
-    header.extend_from_slice(
-        base64::engine::general_purpose::STANDARD
-            .encode(&*pair)
-            .as_bytes(),
-    );
-    Ok(Some(Zeroizing::new(header)))
+    let user_len = pair.len();
+    pair.push(b':').map_err(|_| storage_refused())?;
+    for byte in percent_decode(pass.unwrap_or("").as_bytes()) {
+        pair.push(byte).map_err(|_| storage_refused())?;
+    }
+    std::str::from_utf8(&pair[..user_len])
+        .and_then(|_| std::str::from_utf8(&pair[user_len + 1..]))
+        .map_err(|_| format!("{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"))?;
+    let encoded_len = base64::encoded_len(pair.len(), true).ok_or_else(storage_refused)?;
+    let header_len = encoded_len.checked_add(6).ok_or_else(storage_refused)?;
+    let mut header = SecureVec::with_capacity(header_len).map_err(|_| storage_refused())?;
+    header.extend(b"Basic ").map_err(|_| storage_refused())?;
+    // The base64 encoder borrows initialized guarded bytes and never produces an owned String.
+    header
+        .read_into(encoded_len, busbar_plugin_abi::secure::Tail::Wipe, |tail| {
+            base64::engine::general_purpose::STANDARD
+                .encode_slice(&pair, tail)
+                .map_err(|_| std::io::Error::other("Basic encoding size"))
+        })
+        .map_err(|_| storage_refused())?
+        .map_err(|_| storage_refused())?;
+    Ok(Some(header))
 }
 
 /// The ambiguous-URL refusal: an `@` after the host (`https://tok/en@hooks.example/x`), a credential holding an
