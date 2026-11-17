@@ -172,6 +172,29 @@ fn verdict_of(reply: &busbar_plugin_abi::records::Reply) -> Verdict {
 }
 
 #[test]
+fn both_order_verbs_preserve_boundary_indices_and_odd_word_counts() {
+    for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
+        for (decision, verb) in [
+            (Decision::Prefer(indices.clone()), hook::VERB_PREFER),
+            (Decision::Prioritize(indices.clone()), hook::VERB_PRIORITIZE),
+        ] {
+            let out = decision_answer(&decision).unwrap();
+            let mut records = Records::new(out.as_bytes());
+            let head = records.next().unwrap().unwrap();
+            assert_eq!(head.tag, htag::VERDICT);
+            let verdict: Verdict = head.pod().unwrap();
+            assert_eq!((verdict.verb, verdict.reject_status), (verb, 0));
+            let order = records.next().unwrap().unwrap();
+            assert_eq!(order.tag, htag::ORDER);
+            let expected: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            assert_eq!(order.body, expected);
+            assert!(records.next().is_none());
+            assert_eq!(out.as_bytes().len() % 8, 0);
+        }
+    }
+}
+
+#[test]
 fn answers_carry_the_verdict_and_its_data() {
     let v = verdict_of(&abstain().unwrap());
     assert_eq!((v.verb, v.reject_status), (hook::VERB_ABSTAIN, 0));
