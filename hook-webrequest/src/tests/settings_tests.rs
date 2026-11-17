@@ -19,7 +19,7 @@ fn a_current_bag_settles_nothing() {
     let loaded = load(br#"{"url":"https://hooks.example/x"}"#).unwrap();
     assert!(loaded.converted.is_none());
     assert!(loaded.warnings.is_empty());
-    assert_eq!(&**loaded.target.url, "https://hooks.example/x");
+    assert_eq!(loaded.target.url.as_slice(), b"https://hooks.example/x");
     assert!(loaded.target.authorization.is_none());
 }
 
@@ -28,7 +28,10 @@ fn a_current_bag_settles_nothing() {
 fn a_timeout_ms_becomes_a_core_limit_and_leaves_the_bag() {
     let loaded = load(br#"{"timeout_ms":250,"url":"http://127.0.0.1:9/x"}"#).unwrap();
     let converted = loaded.converted.expect("an older bag is converted");
-    assert_eq!(converted.config, r#"{"url":"http://127.0.0.1:9/x"}"#);
+    assert_eq!(
+        converted.config.as_bytes(),
+        br#"{"url":"http://127.0.0.1:9/x"}"#
+    );
     assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
     assert!(loaded.warnings.is_empty());
     // The canonical bag is a fixed point.
@@ -60,7 +63,10 @@ fn an_out_of_range_timeout_is_clamped_and_logged() {
 fn a_null_timeout_is_dropped_without_a_limit() {
     let loaded = load(br#"{"url":"https://h.example/","timeout_ms":null}"#).unwrap();
     let converted = loaded.converted.unwrap();
-    assert_eq!(converted.config, r#"{"url":"https://h.example/"}"#);
+    assert_eq!(
+        converted.config.as_bytes(),
+        br#"{"url":"https://h.example/"}"#
+    );
     assert!(converted.limits.is_none());
 }
 
@@ -117,18 +123,12 @@ fn a_refusal_never_echoes_the_url() {
 #[test]
 fn userinfo_becomes_a_basic_header_and_leaves_the_url() {
     let t = target("https://user:p%40ss@h.example/hook?x=1#frag").unwrap();
-    assert_eq!(&**t.url, "https://h.example/hook?x=1");
+    assert_eq!(t.url.as_slice(), b"https://h.example/hook?x=1");
     // base64("user:p@ss")
-    assert_eq!(
-        t.authorization.as_deref().map(Vec::as_slice),
-        Some(&b"Basic dXNlcjpwQHNz"[..])
-    );
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dXNlcjpwQHNz"[..]));
     // A username alone is a credential too (RFC 7617: empty password).
     let t = target("https://user@h.example/").unwrap();
-    assert_eq!(
-        t.authorization.as_deref().map(Vec::as_slice),
-        Some(&b"Basic dXNlcjo="[..])
-    );
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dXNlcjo="[..]));
     assert!(target("https://user%3Aname:pw@h.example/").is_err());
     assert!(target("https://%ff:pw@h.example/").is_err());
 }

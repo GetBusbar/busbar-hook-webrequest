@@ -28,8 +28,6 @@ base64 = { workspace = true }
 http = { workspace = true }
 # JSON float text, as the 1.5.5 projection wrote it (serde_json's own float writer).
 ryu = { workspace = true }
-# The authorization value and the credential-bearing url are wiped when the target is dropped.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 busbar-plugin-test = { workspace = true }

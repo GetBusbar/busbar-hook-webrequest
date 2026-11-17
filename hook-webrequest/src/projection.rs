@@ -9,8 +9,10 @@
 
 use busbar_plugin_abi::fail::{fact, failed, Fail};
 use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec};
-use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Rec, RecErr, Records};
+use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Full, Rec, RecErr, Records};
+use busbar_plugin_abi::secure::SecureVec;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+use std::io::Write as _;
 
 use crate::json::{array, Obj};
 
@@ -189,50 +191,19 @@ fn bucket<'a>(rec: &Rec<'a>) -> Result<Bucket<'a>, RecErr> {
     Ok(b)
 }
 
-/// The prompt a CONVERSATION record carries, in 1.5.5's `system` and `{role, text}` messages.
-struct Prompt {
-    system: Option<String>,
-    messages: Vec<(String, String)>,
-}
-
-/// CONVERSATION JSON (`{"system"?, "messages": [{"role", "content": string | array}], "tools"?}`) to the
-/// 1.5.5 prompt. A message's `content` array is its text parts, concatenated.
-fn prompt(bytes: &[u8]) -> Result<Prompt, sonic_rs::Error> {
-    let value: sonic_rs::Value = sonic_rs::from_slice(bytes)?;
-    let system = value
-        .get("system")
-        .and_then(|s| s.as_str())
-        .map(str::to_owned);
-    let mut messages = Vec::new();
-    if let Some(items) = value.get("messages").and_then(|m| m.as_array()) {
-        for item in items.iter() {
-            let role = item
-                .get("role")
-                .and_then(|r| r.as_str())
-                .unwrap_or("")
-                .to_owned();
-            let text = item.get("content").map(content_text).unwrap_or_default();
-            messages.push((role, text));
-        }
-    }
-    Ok(Prompt { system, messages })
-}
-
-fn content_text(content: &sonic_rs::Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_owned();
-    }
-    let mut text = String::new();
-    if let Some(parts) = content.as_array() {
-        for part in parts.iter() {
-            if let Some(s) = part.as_str() {
-                text.push_str(s);
-            } else if let Some(s) = part.get("text").and_then(|t| t.as_str()) {
-                text.push_str(s);
-            }
-        }
-    }
-    text
+/// Borrow each text part in the same order the 1.5.5 prompt concatenated them.
+fn content_parts(content: Option<&sonic_rs::Value>) -> impl Iterator<Item = &str> {
+    content.into_iter().flat_map(|content| {
+        content
+            .as_str()
+            .into_iter()
+            .chain(content.as_array().into_iter().flat_map(|parts| {
+                parts.iter().filter_map(|part| {
+                    part.as_str()
+                        .or_else(|| part.get("text").and_then(|text| text.as_str()))
+                })
+            }))
+    })
 }
 
 /// The op envelope for `op` over the view `bytes`: `{"candidates":[..],"context":{..},"request":{..},
@@ -241,174 +212,201 @@ fn content_text(content: &sonic_rs::Value) -> String {
 ///
 /// # Errors
 /// The view is malformed (core's fault), or its CONVERSATION is not JSON.
-pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<Vec<u8>, Fail> {
+pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
     let view = View::read(bytes).map_err(Fail::from)?;
-    let prompt = view.conversation.map(prompt).transpose().map_err(|_| {
-        Fail::failed_because(
-            failed::F_PROTOCOL,
-            "webrequest: the view's conversation is not JSON",
-        )
-    })?;
+    let prompt = view
+        .conversation
+        .map(sonic_rs::from_slice::<sonic_rs::Value>)
+        .transpose()
+        .map_err(|_| {
+            Fail::failed_because(
+                failed::F_PROTOCOL,
+                "webrequest: the view's conversation is not JSON",
+            )
+        })?;
     let tap = op == Op::Notify;
-    let mut out = Vec::with_capacity(bytes.len() * 2 + 512);
-    let mut env = Obj::open(&mut out);
+    let mut out = SecureVec::with_capacity(bytes.len().saturating_mul(2).saturating_add(512))
+        .map_err(|_| Full)?;
+    let mut env = Obj::open(&mut out)?;
     env.with("candidates", |out| {
         let items: &[Candidate<'_>] = if tap { &[] } else { &view.candidates };
-        array(out, items, candidate_json);
-    });
+        array(out, items, candidate_json)
+    })?;
     env.with("context", |out| {
-        let mut ctx = Obj::open(out);
+        let mut ctx = Obj::open(out)?;
         if !tap {
             if !view.buckets.is_empty() {
-                ctx.with("budget", |out| array(out, &view.buckets, bucket_json));
+                ctx.with("budget", |out| array(out, &view.buckets, bucket_json))?;
             }
             if let Some(remaining) = view.budget_remaining {
-                ctx.int("budget_remaining", remaining);
+                ctx.int("budget_remaining", remaining)?;
             }
         }
-        ctx.close();
-    });
+        ctx.close()
+    })?;
     env.with("request", |out| {
         request_json(out, &view, prompt.as_ref(), tap)
-    });
+    })?;
     if let Some(stage) = view.stage {
-        env.with("stage", |out| stage_json(out, &view, stage));
+        env.with("stage", |out| stage_json(out, &view, stage))?;
     }
-    env.close();
+    env.close()?;
     // `op` goes last, after the sorted members: replace the closing brace.
-    out.pop();
-    out.extend_from_slice(b",\"op\":");
-    crate::json::string(&mut out, op.word());
-    out.push(b'}');
+    out.truncate(out.len() - 1);
+    out.write_all(b",\"op\":").map_err(|_| Full)?;
+    crate::json::string(&mut out, op.word())?;
+    out.write_all(b"}").map_err(|_| Full)?;
     Ok(out)
 }
 
-fn candidate_json(out: &mut Vec<u8>, c: &Candidate<'_>) {
+fn candidate_json(out: &mut SecureVec, c: &Candidate<'_>) -> Result<(), Full> {
     let r = &c.rec;
-    let mut o = Obj::open(out);
-    o.uint("available_concurrency", u64::from(r.available_concurrency));
+    let mut o = Obj::open(out)?;
+    o.uint("available_concurrency", u64::from(r.available_concurrency))?;
     if r.flags & hook::C_HAS_BUDGET != 0 {
-        o.int("budget_remaining", r.budget_remaining_micros);
+        o.int("budget_remaining", r.budget_remaining_micros)?;
     }
     if r.flags & hook::C_HAS_CONTEXT_MAX != 0 {
-        o.uint("context_max", r.context_max);
+        o.uint("context_max", r.context_max)?;
     }
     if r.flags & hook::C_HAS_COST != 0 {
-        o.float("cost_per_mtok", r.cost_per_mtok_micros as f64 / 1_000_000.0);
+        o.float("cost_per_mtok", r.cost_per_mtok_micros as f64 / 1_000_000.0)?;
     }
-    o.uint("idx", u64::from(r.index));
+    o.uint("idx", u64::from(r.index))?;
     if r.flags & hook::C_HAS_LATENCY != 0 {
-        o.float("latency_ms", r.latency_ms as f64);
+        o.float("latency_ms", r.latency_ms as f64)?;
     }
-    o.str("model", c.model);
-    o.str("provider", c.provider);
+    o.str("model", c.model)?;
+    o.str("provider", c.provider)?;
     if r.flags & hook::C_HAS_RATE_HEADROOM != 0 {
         o.float(
             "rate_headroom",
             f64::from(r.rate_headroom_ppm) / 1_000_000.0,
-        );
+        )?;
     }
     if !c.tags.is_empty() {
         o.with("tags", |out| {
-            array(out, &c.tags, |out, tag| crate::json::string(out, tag));
-        });
+            array(out, &c.tags, |out, tag| crate::json::string(out, tag))
+        })?;
     }
     if let Some(tier) = c.tier {
-        o.str("tier", tier);
+        o.str("tier", tier)?;
     }
-    o.uint("weight", u64::from(r.weight));
-    o.close();
+    o.uint("weight", u64::from(r.weight))?;
+    o.close()
 }
 
-fn bucket_json(out: &mut Vec<u8>, b: &Bucket<'_>) {
-    let mut o = Obj::open(out);
-    o.str("bucket_id", b.id);
+fn bucket_json(out: &mut SecureVec, b: &Bucket<'_>) -> Result<(), Full> {
+    let mut o = Obj::open(out)?;
+    o.str("bucket_id", b.id)?;
     o.with("budget_group", |out| match b.group {
         Some(group) => crate::json::string(out, group),
-        None => out.extend_from_slice(b"null"),
-    });
-    o.str("budget_period", b.period);
+        None => out.write_all(b"null").map_err(|_| Full),
+    })?;
+    o.str("budget_period", b.period)?;
     if let Some(pool) = b.pool {
-        o.str("pool", pool);
+        o.str("pool", pool)?;
     }
-    o.int("remaining_micros", b.rec.remaining_micros);
+    o.int("remaining_micros", b.rec.remaining_micros)?;
     let spend = if b.rec.flags & hook::B_HAS_SPEND != 0 {
         b.rec.spend_micros_at_current_rate
     } else {
         0
     };
-    o.int("spend_micros_at_current_rate", spend);
-    o.uint("window_start", b.rec.window_start_s);
-    o.close();
+    o.int("spend_micros_at_current_rate", spend)?;
+    o.uint("window_start", b.rec.window_start_s)?;
+    o.close()
 }
 
-fn request_json(out: &mut Vec<u8>, v: &View<'_>, prompt: Option<&Prompt>, tap: bool) {
-    let mut o = Obj::open(out);
-    o.bool("has_tools", v.tool_count > 0);
-    o.str("ingress_protocol", v.ingress);
+fn request_json(
+    out: &mut SecureVec,
+    v: &View<'_>,
+    prompt: Option<&sonic_rs::Value>,
+    tap: bool,
+) -> Result<(), Full> {
+    let mut o = Obj::open(out)?;
+    o.bool("has_tools", v.tool_count > 0)?;
+    o.str("ingress_protocol", v.ingress)?;
     if let Some(tokens) = v.max_tokens {
-        o.uint("max_tokens", tokens);
+        o.uint("max_tokens", tokens)?;
     }
-    o.uint("message_count", v.message_count);
+    o.uint("message_count", v.message_count)?;
     if let Some(p) = prompt {
         o.with("messages", |out| {
-            array(out, &p.messages, |out, (role, text)| {
-                let mut m = Obj::open(out);
-                m.str("role", role);
-                m.str("text", text);
-                m.close();
-            });
-        });
+            array(
+                out,
+                p.get("messages")
+                    .and_then(|items| items.as_array())
+                    .into_iter()
+                    .flat_map(|items| items.iter()),
+                |out, item| {
+                    let mut m = Obj::open(out)?;
+                    m.str(
+                        "role",
+                        item.get("role")
+                            .and_then(|role| role.as_str())
+                            .unwrap_or(""),
+                    )?;
+                    m.with("text", |out| {
+                        crate::json::string_parts(out, content_parts(item.get("content")))
+                    })?;
+                    m.close()
+                },
+            )
+        })?;
     }
-    o.str("pool", v.pool);
-    o.bool("stream", v.stream);
-    if let Some(system) = prompt.and_then(|p| p.system.as_deref()) {
-        o.str("system", system);
+    o.str("pool", v.pool)?;
+    o.bool("stream", v.stream)?;
+    if let Some(system) = prompt
+        .and_then(|p| p.get("system"))
+        .and_then(|system| system.as_str())
+    {
+        o.str("system", system)?;
     }
-    o.uint("total_chars", v.total_chars);
+    o.uint("total_chars", v.total_chars)?;
     if !tap && (v.key_id.is_some() || v.key_name.is_some() || v.user.is_some()) {
         o.with("user", |out| {
-            let mut u = Obj::open(out);
+            let mut u = Obj::open(out)?;
             if let Some(id) = v.key_id {
-                u.str("key_id", id);
+                u.str("key_id", id)?;
             }
             if let Some(name) = v.key_name {
-                u.str("key_name", name);
+                u.str("key_name", name)?;
             }
             if let Some(user) = v.user {
-                u.str("user", user);
+                u.str("user", user)?;
             }
-            u.close();
-        });
+            u.close()
+        })?;
     }
-    o.close();
+    o.close()
 }
 
-fn stage_json(out: &mut Vec<u8>, v: &View<'_>, stage: u64) {
+fn stage_json(out: &mut SecureVec, v: &View<'_>, stage: u64) -> Result<(), Full> {
     let at = match stage {
         hook::STAGE_CANDIDATE => "candidate",
         hook::STAGE_ROUTING => "routing",
         _ => "response",
     };
-    let mut o = Obj::open(out);
-    o.str("at", at);
+    let mut o = Obj::open(out)?;
+    o.str("at", at)?;
     if let Some(attempt) = v.attempt {
-        o.uint("attempt_number", attempt);
+        o.uint("attempt_number", attempt)?;
     }
     if let Some(model) = v.stage_model {
-        o.str("model", model);
+        o.str("model", model)?;
     }
     if let Some(outcome) = v.outcome {
-        o.str("outcome", outcome);
+        o.str("outcome", outcome)?;
     }
     if let Some(previous) = v.previous_failure {
-        o.str("previous_failure", previous);
+        o.str("previous_failure", previous)?;
     }
     if let Some(remaining) = v.remaining_candidates {
-        o.uint("remaining_candidates", remaining);
+        o.uint("remaining_candidates", remaining)?;
     }
     if let Some(status) = v.status {
-        o.uint("status", status);
+        o.uint("status", status)?;
     }
-    o.close();
+    o.close()
 }
