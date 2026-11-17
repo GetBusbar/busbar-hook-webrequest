@@ -159,3 +159,22 @@ fn target_bytes_have_shared_sdk_custody() {
     assert_eq!(decoded, expected.as_bytes());
     assert_eq!(target.url.as_ref(), b"https://h.example/hook");
 }
+
+/// A bag that is not JSON is refused in the parser's words only: never its position and input fragment,
+/// which would echo the url and any credential it carries.
+#[test]
+fn a_malformed_bag_is_refused_without_echoing_it() {
+    for bag in [
+        r#"{"url":"https://u:S3CR@h.example/"x"#,
+        r#"{"url":"https://u:S3CR@h.example/",}"#,
+    ] {
+        let why = refused(bag);
+        assert!(
+            why.starts_with("webrequest: invalid plugin config: "),
+            "{why}"
+        );
+        assert!(!why.contains("S3CR"), "the refusal echoes the bag: {why}");
+        assert!(!why.contains('\n'), "the refusal is one line: {why}");
+        assert!(!why.contains(" at line "), "{why}");
+    }
+}

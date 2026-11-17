@@ -86,8 +86,8 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
             "{ALIAS}: invalid plugin config: settings must be a JSON object"
         ));
     }
-    let value: sonic_rs::Value =
-        sonic_rs::from_str(text).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
+    let value: sonic_rs::Value = sonic_rs::from_str(text)
+        .map_err(|e| format!("{ALIAS}: invalid plugin config: {}", words(&e)))?;
     let object = value
         .as_object()
         .ok_or_else(|| format!("{ALIAS}: invalid plugin config: settings must be a JSON object"))?;
@@ -321,4 +321,21 @@ fn scheme_echo(raw: &str, parsed: bool) -> String {
     } else {
         format!("{scheme}:***")
     }
+}
+
+/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
+/// would echo the bag, and the url and credential it carries (busbar#448 proposes one shared helper).
+fn words(e: &sonic_rs::Error) -> String {
+    let text = e.to_string();
+    if e.line() == 0 {
+        return text;
+    }
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    text.match_indices(&position)
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let rest = &text[at + position.len()..];
+            rest.is_empty() || rest.starts_with("\n\n\t")
+        })
+        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
