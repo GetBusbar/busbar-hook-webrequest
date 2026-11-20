@@ -5,7 +5,7 @@
     "plugin": "busbar-hook-webrequest",
     "slug": "webrequest-forward-failed",
     "title": "Webrequest hook could not get a usable reply",
-    "summary": "A decide or transform call to the configured URL failed: the request could not be sent, the target answered an error or redirect status, the reply was empty, not JSON, too deep, over 65536 bytes, or not a valid verdict. The pool's on_error policy then applies. The reason is in the line.",
+    "summary": "A decide or transform call to the configured URL failed: the request could not be sent, the target answered an error or redirect status, the reply was empty, not JSON, too deep, over 65536 bytes, or not a valid verdict. The hook binding's on_error policy then applies. The reason is in the line.",
     "action": "Check that the target service is up and answers 2xx with a small JSON object ({} or {\"abstain\":true} for no opinion). A target that is slow is cut off by the instance's limits.timeout_ms.",
     "since": "1.6.0",
     "retired": false

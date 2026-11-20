@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! C-HOOK-PROJECTION's golden, held in this plugin: the 1.5.5 projection JSON rebuilt from a view's records,
-//! byte for byte (keys in byte order with `op` last; an optional member present exactly when its record or
-//! presence bit is).
+//! The projection golden, held in this plugin: the generic view's records as JSON, byte for byte (keys in byte
+//! order with `op` last; an optional member present exactly when its record or presence bit is).
 
-use busbar_plugin_abi::fail::fact;
-use busbar_plugin_abi::hook::{self, tag as htag, CandidateRec};
-use busbar_plugin_abi::records::{tag, Reply, Writer as _};
+use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec};
+use busbar_plugin_abi::records::{Reply, Writer as _};
 
 use crate::projection::{write, Op};
 
-/// A view of one candidate over pool `p`, ingress `openai`, five chars in one message.
+/// A view of one candidate over member group `g`, with one projection field.
 fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
     let mut v = Reply::new();
-    v.put_fact(fact::PJ_TOTAL_CHARS, 5).unwrap();
-    v.put_fact(fact::PJ_MESSAGE_COUNT, 1).unwrap();
-    v.put_fact_text(hook::S_POOL, "p").unwrap();
-    v.put_fact_text(hook::S_INGRESS_PROTOCOL, "openai").unwrap();
+    v.put_pair(htag::P_FIELD, "size", b"5").unwrap();
+    v.put_fact_text(hook::S_GROUP, "g").unwrap();
     let mut tail = Reply::new();
-    tail.put_text(htag::C_MODEL, "m").unwrap();
+    tail.put_text(htag::C_MEMBER, "m").unwrap();
     tail.put_text(htag::C_PROVIDER, "prov").unwrap();
     let rec = CandidateRec {
         index: 0,
-        flags: hook::C_HAS_CONTEXT_MAX,
-        context_max: 8000,
+        flags: 0,
+        context_max: 0,
         cost_per_mtok_micros: 0,
         latency_ms: 0,
         budget_remaining_micros: 0,
@@ -48,19 +44,18 @@ fn text(op: Op, v: &Reply) -> String {
 }
 
 #[test]
-fn a_decide_projection_is_the_1_5_5_envelope() {
+fn a_decide_projection_is_the_generic_envelope() {
     assert_eq!(
         text(Op::Decide, &view(|_| {})),
         concat!(
-            r#"{"candidates":[{"available_concurrency":4,"context_max":8000,"idx":0,"model":"m","#,
+            r#"{"candidates":[{"available_concurrency":4,"idx":0,"member":"m","#,
             r#""provider":"prov","weight":1}],"context":{},"#,
-            r#""request":{"has_tools":false,"ingress_protocol":"openai","message_count":1,"pool":"p","#,
-            r#""stream":false,"total_chars":5},"op":"decide"}"#
+            r#""request":{"fields":{"size":"5"},"group":"g"},"op":"decide"}"#
         )
     );
 }
 
-/// A tap carries no candidates and no user, as 1.5.5's taps had none; `op` says so.
+/// A tap carries no candidates and no user; `op` says so.
 #[test]
 fn a_notify_projection_carries_no_candidates_and_no_user() {
     let v = view(|v| v.put_fact_text(hook::S_KEY_ID, "k1").unwrap());
@@ -75,42 +70,165 @@ fn a_notify_projection_carries_no_candidates_and_no_user() {
     assert!(text(Op::Decide, &v).contains(r#""user":{"key_id":"k1"}"#));
 }
 
+/// A view with every optional member: a candidate with each presence bit, tags and a tier; two budget buckets;
+/// the remaining budget; the user.
+fn full_view() -> Reply {
+    view(|v| {
+        let mut tail = Reply::new();
+        tail.put_text(htag::C_TAG, "fast").unwrap();
+        tail.put_text(htag::C_MEMBER, "m2").unwrap();
+        tail.put_text(htag::C_TIER, "gold").unwrap();
+        tail.put_text(htag::C_PROVIDER, "p2").unwrap();
+        tail.put_text(htag::C_TAG, "eu").unwrap();
+        let rec = CandidateRec {
+            index: 1,
+            flags: hook::C_HAS_LATENCY | hook::C_HAS_BUDGET | hook::C_HAS_RATE_HEADROOM,
+            context_max: 0,
+            cost_per_mtok_micros: 0,
+            latency_ms: 420,
+            budget_remaining_micros: -5,
+            error_rate_ppm: 0,
+            breaker: 0,
+            rate_headroom_ppm: 750_000,
+            _r: 0,
+            weight: 2,
+            available_concurrency: 16,
+        };
+        v.put_pod_tail(htag::CANDIDATE, &rec, tail.as_bytes())
+            .unwrap();
+        let mut tail = Reply::new();
+        tail.put_text(htag::B_ID, "b1").unwrap();
+        tail.put_text(htag::B_PERIOD, "monthly").unwrap();
+        tail.put_text(htag::B_GROUP, "team").unwrap();
+        let rec = BudgetRec {
+            remaining_micros: 9,
+            spend_micros_at_current_rate: 4,
+            window_start_s: 1_700_000_000,
+            flags: hook::B_HAS_SPEND,
+            _r: 0,
+        };
+        v.put_pod_tail(htag::BUDGET, &rec, tail.as_bytes()).unwrap();
+        let mut tail = Reply::new();
+        tail.put_text(htag::B_ID, "b2").unwrap();
+        tail.put_text(htag::B_PERIOD, "daily").unwrap();
+        let rec = BudgetRec {
+            remaining_micros: -1,
+            spend_micros_at_current_rate: 7,
+            window_start_s: 0,
+            flags: 0,
+            _r: 0,
+        };
+        v.put_pod_tail(htag::BUDGET, &rec, tail.as_bytes()).unwrap();
+        v.put_fact(hook::S_BUDGET_REMAINING_MICROS, (-7i64) as u64)
+            .unwrap();
+        v.put_fact_text(hook::S_KEY_ID, "k1").unwrap();
+        v.put_fact_text(hook::S_KEY_NAME, "n1").unwrap();
+        v.put_fact_text(hook::S_USER_SUBJECT, "u1").unwrap();
+    })
+}
+
+/// Every optional member, byte for byte: the tags in the view's order, a bucket without a group as `null`, a
+/// spend without its presence bit as 0.
+#[test]
+fn a_decide_projection_writes_every_optional_member() {
+    assert_eq!(
+        text(Op::Decide, &full_view()),
+        concat!(
+            r#"{"candidates":[{"available_concurrency":4,"idx":0,"member":"m","#,
+            r#""provider":"prov","weight":1},{"available_concurrency":16,"budget_remaining":-5,"#,
+            r#""idx":1,"latency_ms":420.0,"member":"m2","#,
+            r#""provider":"p2","rate_headroom":0.75,"tags":["fast","eu"],"tier":"gold","weight":2}],"#,
+            r#""context":{"budget":[{"bucket_id":"b1","budget_group":"team","budget_period":"monthly","#,
+            r#""remaining_micros":9,"spend_micros_at_current_rate":4,"window_start":1700000000},"#,
+            r#"{"bucket_id":"b2","budget_group":null,"budget_period":"daily","remaining_micros":-1,"#,
+            r#""spend_micros_at_current_rate":0,"window_start":0}],"budget_remaining":-7},"#,
+            r#""request":{"fields":{"size":"5"},"group":"g","#,
+            r#""user":{"key_id":"k1","key_name":"n1","user":"u1"}},"#,
+            r#""op":"decide"}"#
+        )
+    );
+}
+
+/// The same view at a tap: no candidates, no budget, no remaining budget, no user.
+#[test]
+fn a_notify_projection_of_the_same_view_carries_none_of_them() {
+    assert_eq!(
+        text(Op::Notify, &full_view()),
+        concat!(
+            r#"{"candidates":[],"context":{},"request":{"fields":{"size":"5"},"group":"g"},"#,
+            r#""op":"notify"}"#
+        )
+    );
+}
+
+/// A malformed candidate or bucket is the view's fault at every point, a tap included.
+#[test]
+fn a_malformed_nested_record_fails_the_view_at_every_point() {
+    let short = |tag| view(|v| v.put(tag, &[1, 2, 3]).unwrap());
+    let bad_parts = view(|v| {
+        let rec = BudgetRec {
+            remaining_micros: 0,
+            spend_micros_at_current_rate: 0,
+            window_start_s: 0,
+            flags: 0,
+            _r: 0,
+        };
+        v.put_pod_tail(htag::BUDGET, &rec, &[1, 2, 3]).unwrap();
+    });
+    for v in [short(htag::CANDIDATE), short(htag::BUDGET), bad_parts] {
+        for op in [Op::Decide, Op::Transform, Op::Notify] {
+            assert!(write(op, v.as_bytes()).is_err(), "{op:?}");
+        }
+    }
+}
+
 #[test]
 fn a_stage_tap_writes_the_stage_object_and_only_then() {
     assert!(!text(Op::Notify, &view(|_| {})).contains("\"stage\""));
     let v = view(|v| {
         v.put_fact(hook::S_STAGE, hook::STAGE_ROUTING).unwrap();
         v.put_fact(hook::S_ATTEMPT, 2).unwrap();
-        v.put_fact_text(hook::S_STAGE_MODEL, "m").unwrap();
+        v.put_fact_text(hook::S_STAGE_MEMBER, "m").unwrap();
     });
     let notify = text(Op::Notify, &v);
     assert!(
-        notify.contains(r#""stage":{"at":"routing","attempt_number":2,"model":"m"}"#),
+        notify.contains(r#""stage":{"at":"routing","attempt_number":2,"member":"m"}"#),
         "{notify}"
     );
 }
 
+/// Each of the three stages is named by its constant and projected as its word; a number that
+/// is no stage of this hook version writes no `stage` member at all.
 #[test]
-fn a_conversation_becomes_the_system_and_the_messages() {
-    let v = view(|v| {
-        v.put(
-            tag::CONVERSATION,
-            br#"{"system":"be brief","messages":[{"role":"user","content":[{"text":"a"},"b"]}]}"#,
-        )
-        .unwrap();
-    });
-    let decide = text(Op::Decide, &v);
-    assert!(
-        decide.contains(r#""messages":[{"role":"user","text":"ab"}]"#)
-            && decide.contains(r#""system":"be brief""#),
-        "{decide}"
-    );
+fn each_stage_constant_projects_its_own_word_and_an_unknown_stage_projects_none() {
+    for (stage, word) in [
+        (hook::STAGE_CANDIDATE, "candidate"),
+        (hook::STAGE_ROUTING, "routing"),
+        (hook::STAGE_RESPONSE, "response"),
+    ] {
+        let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
+        let notify = text(Op::Notify, &v);
+        assert!(
+            notify.contains(&format!(r#""stage":{{"at":"{word}"}}"#)),
+            "{stage}: {notify}"
+        );
+    }
+    for stage in [0, 4, u64::MAX] {
+        let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
+        assert!(!text(Op::Notify, &v).contains("\"stage\""), "{stage}");
+    }
 }
 
+/// The content document travels verbatim, whatever its members; the hook reads none of them.
 #[test]
-fn a_conversation_that_is_not_json_fails_the_hook() {
-    let v = view(|v| v.put(tag::CONVERSATION, b"not json").unwrap());
-    assert!(write(Op::Decide, v.as_bytes()).is_err());
+fn a_json_content_document_travels_verbatim() {
+    let doc = br#"{"b":[{"text":"a"},"b"],"a":"be brief"}"#;
+    let v = view(|v| v.put(htag::CONTENT, doc).unwrap());
+    let decide = text(Op::Decide, &v);
+    assert!(
+        decide.contains(r#""content":{"b":[{"text":"a"},"b"],"a":"be brief"}"#),
+        "{decide}"
+    );
 }
 
 #[test]
@@ -135,15 +253,12 @@ fn the_points_map_to_ops() {
 #[test]
 fn projection_bytes_have_shared_sdk_custody() {
     let v = view(|v| {
-        v.put(
-            tag::CONVERSATION,
-            br#"{"messages":[{"role":"user","content":["a\n",{"text":"b\""}]}]}"#,
-        )
-        .unwrap();
+        v.put(htag::CONTENT, br#"{"x":["a\n",{"text":"b\""}]}"#)
+            .unwrap();
     });
     let body: busbar_plugin_abi::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
     let body = std::str::from_utf8(&body).unwrap();
-    assert!(body.contains(r#""messages":[{"role":"user","text":"a\nb\""}]"#));
+    assert!(body.contains(r#""content":{"x":["a\n",{"text":"b\""}]}"#));
     assert!(body.ends_with(r#","op":"transform"}"#));
 }
 
@@ -166,5 +281,44 @@ fn json_string_propagates_partial_write_errors() {
     }
     for available in [0, 1, 3, 7] {
         assert!(crate::json::string(&mut RefuseAfter(available), "a\n\u{1}z").is_err());
+    }
+}
+
+/// Every escape, byte for byte: each control character, the quote, the backslash, and everything else as it is.
+/// Parts are one string, whatever they start and end with.
+#[test]
+fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
+    let all: String =
+        (0u8..=0x7f).map(char::from).collect::<String>() + "caf\u{e9} \u{65e5}\u{2028}\u{1f600}";
+    let mut out = Vec::new();
+    crate::json::string(&mut out, &all).unwrap();
+    let mut expected = String::from("\"");
+    for c in all.chars() {
+        match c {
+            '"' => expected.push_str("\\\""),
+            '\\' => expected.push_str("\\\\"),
+            '\u{8}' => expected.push_str("\\b"),
+            '\u{c}' => expected.push_str("\\f"),
+            '\n' => expected.push_str("\\n"),
+            '\r' => expected.push_str("\\r"),
+            '\t' => expected.push_str("\\t"),
+            c if c < ' ' => expected.push_str(&format!("\\u{:04x}", c as u32)),
+            c => expected.push(c),
+        }
+    }
+    expected.push('"');
+    assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
+    // The reader this plugin uses writes a string the same way.
+    assert_eq!(expected, sonic_rs::to_string(&all).unwrap());
+
+    for parts in [
+        &["", "\n", "", "a\"", "\\b", "\u{1}"][..],
+        &["plain", " and ", "plain"],
+        &[],
+    ] {
+        let (mut joined, mut whole) = (Vec::new(), Vec::new());
+        crate::json::string_parts(&mut joined, parts.iter().copied()).unwrap();
+        crate::json::string(&mut whole, &parts.concat()).unwrap();
+        assert_eq!(joined, whole, "{parts:?}");
     }
 }

@@ -6,14 +6,14 @@
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::hook::{self, Hook};
 use busbar_plugin_abi::host::{level, Host, HostExt as _};
-use busbar_plugin_abi::need::need::{fetch, Fetch, NeedErr};
+use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
 use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out, Reply};
 use busbar_plugin_abi::types::Status;
 
 use crate::projection::{self, Op};
-use crate::reply::{self, MAX_REPLY_BYTES};
+use crate::reply::{self, Failure, MAX_REPLY_BYTES};
 use crate::settings::{self, Converted, Target};
 use crate::{ALIAS, ERRORS, FORWARD_FAILED, NOTIFY_DROPPED, SETTINGS_REFUSED};
 
@@ -51,7 +51,7 @@ impl Open for Webrequest {
     /// The canonical bag, and the core limit the 1.x `timeout_ms` became, when `open` converted an older bag.
     fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
         if let Some(converted) = &self.converted {
-            settled::config(w, converted.config.as_bytes())?;
+            settled::config(w, &converted.config)?;
             if let Some(limits) = &converted.limits {
                 settled::core_cfg(w, core_cfg::LIMITS, "", limits.as_bytes())?;
             }
@@ -95,58 +95,52 @@ impl Hook for Webrequest {
                 format!("{ALIAS}: no such decision point ({point})"),
             ));
         };
-        let body = view.with(|bytes| projection::write(op, bytes))?;
-        let sent = self.forward(&body).await;
-        match op {
-            Op::Decide => {
-                let got = sent.map_err(forward_failed)?;
-                let value = reply::interpret(got.status, &got.body).map_err(forward_failed_text)?;
-                let decision = reply::lower_decision(&value)
-                    .map_err(|why| forward_failed_text(format!("{ALIAS}: {why}")))?;
-                Ok(reply::decision_answer(&decision)?)
+        // The POST body is wiped and released as soon as the FETCH has answered.
+        let sent = {
+            let body = view.with(|bytes| projection::write(op, bytes))?;
+            self.forward(&body).await
+        };
+        if op == Op::Notify {
+            // Fire and forget: a tap can never delay or fail the served request.
+            let dropped = match sent {
+                Ok(got) => reply::delivered(got.status).err().map(|why| why.text),
+                Err(e) => Some(transport_text(e)),
+            };
+            if let Some(why) = dropped {
+                h.log_error(
+                    level::WARN,
+                    NOTIFY_DROPPED,
+                    &format!("{why}; notify dropped"),
+                );
             }
-            Op::Transform => {
-                let got = sent.map_err(forward_failed)?;
-                let value = reply::interpret(got.status, &got.body).map_err(forward_failed_text)?;
-                let rewrite = reply::lower_rewrite(&value)
-                    .map_err(|why| forward_failed_text(format!("{ALIAS}: {why}")))?;
-                Ok(reply::rewrite_answer(&rewrite)?)
-            }
-            Op::Notify => {
-                // Fire and forget: a tap can never delay or fail the served request.
-                let dropped = match sent {
-                    Ok(got) => reply::delivered(got.status).err(),
-                    Err(e) => Some(transport_text(e)),
-                };
-                if let Some(why) = dropped {
-                    h.log_error(
-                        level::WARN,
-                        NOTIFY_DROPPED,
-                        &format!("{why}; notify dropped"),
-                    );
-                }
-                Ok(reply::abstain()?)
-            }
+            return Ok(reply::abstain()?);
         }
+        let got = sent.map_err(forward_failed)?;
+        let value = reply::interpret(got.status, &got.body).map_err(reply_failed)?;
+        let malformed = |why: &str| reply_failed(format!("{ALIAS}: {why}").into());
+        Ok(if op == Op::Decide {
+            reply::decision_answer(&reply::lower_decision(&value).map_err(malformed)?)?
+        } else {
+            reply::rewrite_answer(&reply::lower_rewrite(&value).map_err(malformed)?)?
+        })
     }
 }
 
 impl Webrequest {
     /// POST `body` to the target. Core serves the FETCH under the loopback-allowed egress class, applies the
     /// instance's `limits.timeout_ms` and never follows a redirect on the plugin's behalf.
-    async fn forward(
-        &self,
-        body: &[u8],
-    ) -> Result<busbar_plugin_abi::need::need::Fetched, NeedErr> {
-        let mut headers: Vec<(&str, &[u8])> =
-            vec![("content-type", b"application/json"), ("accept", b"*/*")];
-        if let Some(authorization) = &self.target.authorization {
-            headers.push(("authorization", authorization.as_slice()));
-        }
+    async fn forward(&self, body: &[u8]) -> Result<Fetched, NeedErr> {
+        // The credential is the last header, sent only when the url carried one.
+        let basic = self.target.authorization.as_deref();
+        let headers: [(&str, &[u8]); 3] = [
+            ("content-type", b"application/json"),
+            ("accept", b"*/*"),
+            ("authorization", basic.unwrap_or_default()),
+        ];
         let request = Fetch {
             method: "POST",
             url: std::str::from_utf8(&self.target.url).map_err(|_| NeedErr::Invalid)?,
-            headers: &headers,
+            headers: &headers[..2 + usize::from(basic.is_some())],
             body,
             max_body: MAX_REPLY_BYTES as u64,
             trust: TrustHandle::NONE,
@@ -166,7 +160,7 @@ fn transport_text(e: NeedErr) -> String {
 }
 
 /// A failed FETCH as the hook failing: the failure's facts (`Fail::from`) under this plugin's words and number,
-/// so the pool's `on_error` applies.
+/// so the hook binding's `on_error` applies.
 fn forward_failed(e: NeedErr) -> Fail {
     let base = Fail::from(e);
     let text = transport_text(e);
@@ -179,27 +173,11 @@ fn forward_failed(e: NeedErr) -> Fail {
 }
 
 /// A reply the plugin cannot use (an error status, no JSON, a malformed verdict) as the hook failing.
-fn forward_failed_text(text: String) -> Fail {
-    let code = if text.contains("error status") {
-        failed::F_UPSTREAM
-    } else {
-        failed::F_PROTOCOL
-    };
-    let fail = Fail::failed_because(code, text.clone());
-    match backend_status(&text) {
-        Some(status) => fail.with_fact(fact::FACT_BACKEND_STATUS, u64::from(status)),
-        None => fail,
+pub(crate) fn reply_failed(why: Failure) -> Fail {
+    match why.status {
+        Some(status) => Fail::failed_because(failed::F_UPSTREAM, why.text)
+            .with_fact(fact::FACT_BACKEND_STATUS, u64::from(status)),
+        None => Fail::failed_because(failed::F_PROTOCOL, why.text),
     }
     .with_error(FORWARD_FAILED)
-}
-
-/// The three-digit status an error-status text names, for the backend-status fact.
-fn backend_status(text: &str) -> Option<u16> {
-    let open = text.rfind('(')?;
-    text[open + 1..]
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-        .filter(|s| (400..600).contains(s))
 }

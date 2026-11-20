@@ -29,16 +29,13 @@ fn a_timeout_ms_becomes_a_core_limit_and_leaves_the_bag() {
     let loaded = load(br#"{"timeout_ms":250,"url":"http://127.0.0.1:9/x"}"#).unwrap();
     let converted = loaded.converted.expect("an older bag is converted");
     assert_eq!(
-        converted.config.as_bytes(),
+        converted.config.as_slice(),
         br#"{"url":"http://127.0.0.1:9/x"}"#
     );
     assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
     assert!(loaded.warnings.is_empty());
     // The canonical bag is a fixed point.
-    assert!(load(converted.config.as_bytes())
-        .unwrap()
-        .converted
-        .is_none());
+    assert!(load(&converted.config).unwrap().converted.is_none());
 }
 
 /// 1.5.5 clamped to [1, 5000]: so does the conversion, and says so under 7154.
@@ -64,7 +61,7 @@ fn a_null_timeout_is_dropped_without_a_limit() {
     let loaded = load(br#"{"url":"https://h.example/","timeout_ms":null}"#).unwrap();
     let converted = loaded.converted.unwrap();
     assert_eq!(
-        converted.config.as_bytes(),
+        converted.config.as_slice(),
         br#"{"url":"https://h.example/"}"#
     );
     assert!(converted.limits.is_none());
@@ -177,4 +174,11 @@ fn a_malformed_bag_is_refused_without_echoing_it() {
         assert!(!why.contains('\n'), "the refusal is one line: {why}");
         assert!(!why.contains(" at line "), "{why}");
     }
+}
+
+/// What `open` keeps of an older bag shows nothing: the bag carries the url, and the url a credential.
+#[test]
+fn the_debug_form_of_a_converted_bag_shows_no_credential() {
+    let loaded = load(br#"{"url":"https://user:hunter2@h.example/","timeout_ms":250}"#).unwrap();
+    assert!(!format!("{:?}", loaded.converted).contains("hunter2"));
 }

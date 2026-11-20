@@ -34,12 +34,13 @@ kind ABI, layout, statement and declared needs.
 
 
 - **Migration** off the retired socket/webhook hook transport: point
-  `settings.url` at the same service a `route: webhook` pool used and the
-  wire is compatible (`{op, ...projection}` POST → a
-  `{order|abstain|reject|restrict|rewrite}` reply).
+  `settings.url` at the same service the 1.5.5 `route: webhook` setting named. The
+  exchange is the same (`{op, ...projection}` POST → a
+  `{order|abstain|reject|restrict|rewrite}` reply); the projection is now the generic
+  hook view (see "Differences from 1.5.5").
 - **Failures are failures.** A `decide` or `transform` whose forward fails (transport, timeout,
   a non-2xx status (including a redirect or 600–999), an empty reply (a `204` included),
-  or an oversize, over-deep or not-JSON reply) FAILS the hook, so the pool's `on_error` applies. A reply
+  or an oversize, over-deep or not-JSON reply) FAILS the hook, so the hook binding's `on_error` applies. A reply
   the target sends deliberately (`{}`, `{"abstain":true}`) is an abstain. Busbar's shared reply
   lowering validates the hook reply and chooses its verdict. A `notify` is fire-and-forget.
 - **Isolation** of untrusted hook logic: the untrusted brain runs
@@ -188,6 +189,21 @@ Valid, well-formed settings and replies behave as in 1.5.5 except where an entry
 otherwise. The historical baseline here is `webrequest-hook` tag `v1.0.6`, whose `.busbar-ref`
 pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
 
+- **The projection is the generic hook view.** The hook forwards the view's records as they are and
+  names no plane's request format. `request` carries `group` (the
+  member group the request walks), `fields` (the plane's declared projection fields, text values,
+  keys in byte order), `content_type` and the plane's content document as `content` (when it is
+  JSON) or `content_base64` (otherwise), and `user`. Each candidate carries `member`, `provider`
+  (the providers-library entry), `tags`, `labels` (the member's key/value tags), `cost` (one
+  `{class, expected_units, price_per_unit}` per cost term, `null` for an unpriced term) and the live
+  signals; `stage.member` names the attempt's member. The 1.5.5 members `model`, `pool`,
+  `ingress_protocol`, `has_tools`, `message_count`, `total_chars`, `max_tokens`, `stream`,
+  `messages`, `system`, `context_max` and `cost_per_mtok` are no longer invented by the hook: the
+  plane states what it projects. A view stating one field or label key twice fails the hook.
+- **A rewrite is the plane's document, opaque.** `rewrite` is the replacement content document (any
+  JSON object or array, passed on as the same JSON document; a 1.5.5 `{"messages": [..]}` document included) or
+  `rewrite_base64` its bytes; the plane that declared the content type judges it. An empty
+  `messages` array is no longer read as an abstain: send `{}` or `{"abstain": true}`.
 - **Only 2xx replies carry decisions or rewrites.** The 1.5.5 client's treatment of 600–999 as
   successful responses is no longer preserved. These statuses fail the hook so `on_error` applies.
   A notify still acknowledges 2xx/3xx delivery without reading a reply; other final statuses log a
@@ -202,7 +218,7 @@ pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
   receiver reads as user `us` (RFC 7617: the first `:` ends the user-id), so the target saw the
   wrong credential. Write a `:` meant for the password after the first `:`.
 - **A failed `decide` or `transform` is a failure.** A transport failure, timeout, error status,
-  redirect or invalid reply fails the hook, so the pool's `on_error` applies. The historical
+  redirect or invalid reply fails the hook, so the hook binding's `on_error` applies. The historical
   `v1.0.6` forwarder answered `{}` for either operation instead. Later external-plugin source
   introduced a fallible `decide_result`; the released tag itself did not expose that failure.
 - **A 3xx reply fails `decide` and `transform`** ("redirect not followed"). The 1.5.5 forwarder did

@@ -14,7 +14,8 @@ pub(crate) fn string(out: &mut impl std::io::Write, text: &str) -> Result<(), Fu
     string_parts(out, std::iter::once(text))
 }
 
-/// Concatenate borrowed text parts inside one JSON string, without an owned plaintext staging buffer.
+/// Concatenate borrowed text parts inside one JSON string, without an owned plaintext staging buffer. The bytes
+/// between two escapes are written in one write.
 pub(crate) fn string_parts<'a>(
     out: &mut impl std::io::Write,
     parts: impl IntoIterator<Item = &'a str>,
@@ -22,7 +23,11 @@ pub(crate) fn string_parts<'a>(
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.write_all(b"\"").map_err(|_| Full)?;
     for text in parts {
-        for &b in text.as_bytes() {
+        let bytes = text.as_bytes();
+        // Where the bytes not yet written start.
+        let mut plain = 0;
+        for (at, &b) in bytes.iter().enumerate() {
+            let hex;
             let escaped: &[u8] = match b {
                 b'"' => b"\\\"",
                 b'\\' => b"\\\\",
@@ -32,36 +37,25 @@ pub(crate) fn string_parts<'a>(
                 b'\r' => b"\\r",
                 b'\t' => b"\\t",
                 0..=0x1f => {
-                    out.write_all(&[
+                    hex = [
                         b'\\',
                         b'u',
                         b'0',
                         b'0',
                         HEX[usize::from(b >> 4)],
                         HEX[usize::from(b & 0xf)],
-                    ])
-                    .map_err(|_| Full)?;
-                    continue;
+                    ];
+                    &hex
                 }
-                _ => {
-                    out.write_all(&[b]).map_err(|_| Full)?;
-                    continue;
-                }
+                _ => continue,
             };
+            out.write_all(&bytes[plain..at]).map_err(|_| Full)?;
             out.write_all(escaped).map_err(|_| Full)?;
+            plain = at + 1;
         }
+        out.write_all(&bytes[plain..]).map_err(|_| Full)?;
     }
     out.write_all(b"\"").map_err(|_| Full)
-}
-
-/// A float as JSON: ryu's shortest text, `null` for a value JSON cannot carry.
-pub(crate) fn float(out: &mut SecureVec, value: f64) -> Result<(), Full> {
-    if value.is_finite() {
-        out.write_all(ryu::Buffer::new().format_finite(value).as_bytes())
-    } else {
-        out.write_all(b"null")
-    }
-    .map_err(|_| Full)
 }
 
 /// An object under construction: members are written in the order they are added.
@@ -107,9 +101,16 @@ impl<'a> Obj<'a> {
             .map_err(|_| Full)
     }
 
+    /// A float member: ryu's shortest text, `null` for a value JSON cannot carry.
     pub(crate) fn float(&mut self, name: &str, value: f64) -> Result<(), Full> {
         self.key(name)?;
-        float(self.out, value)
+        if value.is_finite() {
+            self.out
+                .write_all(ryu::Buffer::new().format_finite(value).as_bytes())
+        } else {
+            self.out.write_all(b"null")
+        }
+        .map_err(|_| Full)
     }
 
     /// A member whose value `fill` writes.
