@@ -94,13 +94,6 @@ impl<'a> Obj<'a> {
         write!(self.out, "{value}").map_err(|_| Full)
     }
 
-    pub(crate) fn bool(&mut self, name: &str, value: bool) -> Result<(), Full> {
-        self.key(name)?;
-        self.out
-            .write_all(if value { b"true" } else { b"false" })
-            .map_err(|_| Full)
-    }
-
     /// A float member: ryu's shortest text, `null` for a value JSON cannot carry.
     pub(crate) fn float(&mut self, name: &str, value: f64) -> Result<(), Full> {
         self.key(name)?;
