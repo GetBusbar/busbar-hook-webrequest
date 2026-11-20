@@ -31,28 +31,10 @@ Native source qualification follows on the frozen SHA and reconciled authored lo
 
 ## Webrequest application scenarios
 
-The eight application scenario files below move byte-for-byte from core
-`c8b257e7fcf44e2f5d2c6b2e5e5d78414ea93006` into
-`hook-webrequest/tests/admin_application/`. The owner's build script exports
-`__busbar_context_tests!(admin_application, "busbar-hook-webrequest")`; the
-assembled host invokes that declaration through its generic source context.
-The original `admin_application_<file>` module names, child-process witnesses,
-real signed Webrequest fixture, settings/schema/refusal cases, and every
-assertion remain intact. The replacement scenario also retains its real signed
-Ranking replacement and distinct-product assertions. No neutral substitute or
-new runtime/support package is introduced.
-
-| Source file | Tests | Assertions |
-|---|---:|---:|
-| `admin_config_history_and_overlay.rs` | 3 | 47 |
-| `admin_hook_crud_contracts.rs` | 7 | 73 |
-| `admin_hook_overlay_reset.rs` | 1 | 11 |
-| `admin_hook_read_metadata.rs` | 3 | 49 |
-| `admin_hook_replacement.rs` | 1 | 17 |
-| `admin_hook_settings_ack.rs` | 1 | 13 |
-| `admin_hook_timeout.rs` | 1 | 33 |
-| `admin_scope_ladder.rs` | 1 | 14 |
-| Total | 18 | 257 |
-
-This records source ownership and preservation, not a claim that the assembled
-application scenarios have been executed against a newly built product cohort.
+The eight hook administration scenario files (18 tests, 257 assertions) are
+core's admin-API tests, not this plugin's: they live in core at
+`crates/busbar/src/tests/admin_application/`, mounted by core's own
+`distribution.rs` (OP-H4). This repository keeps no copy and declares no test
+context. The former-name assertion of `tests/root/migration_table.rs` is
+carried by the plugin header itself (`former_names: "webrequest,busbar-webrequest"`
+in `hook-webrequest/src/lib.rs`).
