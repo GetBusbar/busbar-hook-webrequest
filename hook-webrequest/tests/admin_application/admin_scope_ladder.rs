@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use busbar_contract::json::{self, JsonValueTrait as _};
+
 use crate::root::test_plugins as plugins;
 use crate::test_common as common;
 
@@ -66,18 +68,12 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory = plugins::scratch(
         "test_admin_v1_scope_ladder_e2e_with_group_mapped_principals-actual-store",
     );
@@ -87,40 +83,29 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
     let oidc_path = common::plugins::token_verifier_cdylib_path()
         .expect("the freshly built actual OIDC product is required");
-    let oidc_statement = busbar_plugin_loader::dispatch::rendering_of_library(&oidc_path)
-        .expect("the actual OIDC statement reads")
-        .expect("the actual OIDC exports its statement");
-    let oidc_module = busbar_contract::abi::mechanism::rendering::read(&oidc_statement)
-        .expect("the actual OIDC statement is valid")
-        .name;
+    // A native MIN-3 image: its stamp names it (the door statement reader is gone with the door path).
+    let oidc_module = crate::root::test_plugins::native_image(&oidc_path).name;
     common::credentials::install_auth_plugin(&directory, &oidc_module, "test-scope-module", true);
     let viewers_token = common::credentials::token_for("viewers", &["viewers"], AUDIENCE);
     let admins_token = common::credentials::token_for("admins", &["admins"], AUDIENCE);
     let strangers_token = common::credentials::token_for("strangers", &["strangers"], AUDIENCE);
     let sneaky_token = common::credentials::token_for("sneaky", &["sneaky"], AUDIENCE);
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -133,44 +118,48 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "admintok").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
-    document["identity-providers"]["test-scope-module"] = serde_json::json!({
+    document["identity-providers"]["test-scope-module"] = json::json!({
         "module": oidc_module,
         "settings": common::credentials::settings(AUDIENCE),
         "max_admin_scope": "full",
     });
-    document["identity-providers"]["other-module"] = serde_json::json!({
+    document["identity-providers"]["other-module"] = json::json!({
         "module": oidc_module,
         "settings": common::credentials::settings("api://other-provider"),
         "max_admin_scope": "full",
     });
-    document["auth"]["chain"] = serde_json::json!(["other-module"]);
-    document["auth"]["admin_auth"] = serde_json::json!(["test-scope-module", operator]);
-    document["auth"]["role_bindings"] = serde_json::json!({
+    document["auth"]["chain"] = json::json!(["other-module"]);
+    document["auth"]["admin_auth"] = json::json!(["test-scope-module", operator]);
+    document["auth"]["role_bindings"] = json::json!({
         "test-scope-module": {
             "viewers": { "admin_scope": "read-only" },
             "admins": { "admin_scope": "full" },
         },
         "other-module": { "sneaky": { "admin_scope": "full" } },
     });
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
-    let rules = Arc::new(crate::root::door_steps::Rules::default())
-        as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = crate::root::test_plugins::bootstrap_fresh_application_store(
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::test_plugins::bootstrap_fresh_application_store(
         &config,
         &plugin_config,
         &directory,
@@ -180,7 +169,7 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay),
         HashSet::new(),
@@ -202,7 +191,7 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook product is admitted before any registration request"
     );
     let router =
@@ -212,15 +201,15 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
     let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = reqwest::Client::new();
     let with = |tok: &str, req: reqwest::RequestBuilder| {
-        req.header("x-admin-token", tok)
+        req.header("authorization", format!("Bearer {tok}"))
             .header("content-type", "application/json")
     };
-    let hook_body = serde_json::json!({
+    let hook_body = json::json!({
         "name": "scoped-hook",
-        "config": {"kind": "tap", "module": "test-hook", "settings": {"url": "http://127.0.0.1:1/"}}
+        "config": {"kind": "tap", "module": "webrequest", "settings": {"url": "http://127.0.0.1:1/"}}
     })
     .to_string();
-    let key_body = serde_json::json!({"name": "k"}).to_string();
+    let key_body = json::json!({"name": "k"}).to_string();
 
     let r = with(
         &viewers_token,
@@ -239,7 +228,7 @@ async fn test_admin_v1_scope_ladder_e2e_with_group_mapped_principals() {
     .await
     .unwrap();
     assert_eq!(r.status().as_u16(), 403, "read-only cannot mint (Full)");
-    let body: serde_json::Value = r.json().await.unwrap();
+    let body: json::Value = r.json().await.unwrap();
     assert_eq!(body["error"]["code"], "forbidden");
     let r = with(
         &viewers_token,

@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use busbar_contract::json::{self, JsonValueTrait as _};
+
 use crate::root::test_plugins as plugins;
 
 #[tokio::test]
@@ -63,18 +65,12 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory =
         plugins::scratch("test_admin_v1_put_hook_replaces_live_with_guards-actual-store");
     let archive = plugins::signed(
@@ -83,27 +79,20 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(&hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -113,13 +102,12 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         .expect("stage actual signed hook product");
     // The replacement is a second dropped-in hook staged from this repo's own library under its own
     // alias: no other plugin is loaded.
-    let mut replacement_manifest = plugins::manifest(
+    let mut replacement_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    replacement_manifest.alias = "replacement".into();
-    replacement_manifest.statement = Some(hex::encode(&hook_statement));
+    replacement_manifest.alias = "busbar-webrequest".into();
     let replacement_archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         replacement_manifest,
@@ -132,32 +120,39 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "admintok").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
     let rules = Arc::new(crate::root::door_steps::Rules::default())
         as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = busbar_kernel::appbuild::bootstrap_config_store(&config, &plugin_config)
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::min3_boot::fixture::open(&config, &plugin_config, rules.clone())
         .await
-        .expect("the actual Store opens the configuration authority");
-    let anchor = crate::root::real_store::core_over(anchor).await;
+        .expect("the actual Store opens the configuration authority")
+        .admit()
+        .await;
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay),
         HashSet::new(),
@@ -179,20 +174,19 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook is admitted and resolves through its alias"
     );
     let replacement = app
-        .hook_env
-        .registry
-        .resolve("replacement")
+        .plugin_registry
+        .resolve("busbar-webrequest")
         .expect("the signed replacement hook is required");
     assert!(
         !replacement.linked,
         "the replacement must be the signed dropped product"
     );
     assert_eq!(replacement.kind, "hook");
-    let replacement_module = "replacement".to_string();
+    let replacement_module = "busbar-webrequest".to_string();
     let router =
         busbar_kernel::build_router(crate::root::real_store::hydrated(Arc::new(app)).await);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,12 +195,12 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     let client = reqwest::Client::new();
 
     let admin = |req: reqwest::RequestBuilder| {
-        req.header("x-admin-token", "admintok")
+        req.header("authorization", "Bearer admintok")
             .header("content-type", "application/json")
     };
 
     let missing = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/nope")))
-        .body(serde_json::json!({"config": {"kind": "tap", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}}}).to_string())
+        .body(json::json!({"config": {"kind": "tap", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}}}).to_string())
         .send()
         .await
         .unwrap();
@@ -214,9 +208,9 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
 
     let created = admin(client.post(format!("http://{addr}/api/v1/admin/hooks")))
         .body(
-            serde_json::json!({
+            json::json!({
                 "name": "rep",
-                "config": {"kind": "tap", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}}
+                "config": {"kind": "tap", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}}
             })
             .to_string(),
         )
@@ -225,12 +219,12 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
         .unwrap();
     assert_eq!(created.status().as_u16(), 201);
     let replaced = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/rep")))
-        .body(serde_json::json!({"config": {"kind": "tap", "module": replacement_module, "settings": {"url":"http://127.0.0.1:1/"}}}).to_string())
+        .body(json::json!({"config": {"kind": "tap", "module": replacement_module, "settings": {"url":"http://127.0.0.1:1/"}}}).to_string())
         .send()
         .await
         .unwrap();
     assert_eq!(replaced.status().as_u16(), 200);
-    let got: serde_json::Value = admin(client.get(format!("http://{addr}/api/v1/admin/hooks/rep")))
+    let got: json::Value = admin(client.get(format!("http://{addr}/api/v1/admin/hooks/rep")))
         .send()
         .await
         .unwrap()
@@ -244,7 +238,7 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
 
     let escalate = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/rep")))
         .body(
-            serde_json::json!({"config": {"kind": "gate", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}, "prompt": "rw"}})
+            json::json!({"config": {"kind": "gate", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}, "prompt": "rw"}})
                 .to_string(),
         )
         .send()
@@ -255,8 +249,8 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     let stale = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/rep")))
         .header("if-match", "\"0\"")
         .body(
-            serde_json::json!({
-                "config": {"kind": "tap", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}},
+            json::json!({
+                "config": {"kind": "tap", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}},
             })
             .to_string(),
         )
@@ -278,8 +272,8 @@ async fn test_admin_v1_put_hook_replaces_live_with_guards() {
     let fresh = admin(client.put(format!("http://{addr}/api/v1/admin/hooks/rep")))
         .header("if-match", etag)
         .body(
-            serde_json::json!({
-                "config": {"kind": "tap", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}},
+            json::json!({
+                "config": {"kind": "tap", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}},
             })
             .to_string(),
         )

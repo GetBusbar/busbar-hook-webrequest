@@ -6,7 +6,9 @@
 //!
 //! The reply is the operator's service's answer: `{"reject": {..}}`, `{"restrict": {"tags_any": [..]}}`,
 //! `{"order": [..]}`, `{"prioritize": [..]}`, `{"abstain": true}` or `{}` at a decision point, and
-//! `{"rewrite": {"messages": [..]}}` at a rewrite point. A reject or restrict always takes precedence.
+//! `{"rewrite": <document>}` (a JSON object or array) or `{"rewrite_base64": "<base64>"}` at a rewrite point: the
+//! replacement content document, opaque to this hook, which core hands to the plane that declared its type. A
+//! reject or restrict always takes precedence.
 
 use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
 use busbar_plugin_abi::records::{Full, Reply, Writer as _};
@@ -21,21 +23,30 @@ pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// Maximum JSON nesting depth accepted in a reply (busbar's `MAX_JSON_DEPTH`, a security floor).
 const MAX_REPLY_DEPTH: usize = 128;
 
-/// The longest remote reason phrase a failure text shows, in characters.
-const MAX_PHRASE_CHARS: usize = 128;
-
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
 const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
 const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
-const INVALID_REWRITE: &str = "hook rewrite must be an object with a messages array";
+const INVALID_REWRITE: &str =
+    "hook rewrite must be a JSON object or array, or rewrite_base64 a base64 string, not both";
 
-/// Why a target's answer is no usable reply: the text, in this plugin's words, never the url. An error status
-/// is worded with its code in parentheses, from which the Fail takes the backend-status fact.
-pub(crate) type Failure = String;
+/// Why a target's answer is no usable reply.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    /// The words, in this plugin's own, never the url.
+    pub(crate) text: String,
+    /// The error status (4xx or 5xx) the target answered, when that is why: the Fail's backend-status fact.
+    pub(crate) status: Option<u16>,
+}
 
-/// What a decision point's reply means.
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Failure { text, status: None }
+    }
+}
+
+/// What a decision point's reply means. Its text is borrowed from the parsed reply.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Decision {
+pub(crate) enum Decision<'a> {
     /// No opinion.
     Abstain,
     /// Prefer this order of candidate indices (an empty order is an abstain).
@@ -45,23 +56,23 @@ pub(crate) enum Decision {
     /// Refuse the request. `status` is the hook's own opinion, `None` when it stated none that fits.
     Reject {
         status: Option<u16>,
-        message: String,
+        message: &'a str,
     },
     /// Narrow to the candidates carrying any of these tags.
-    Restrict(Vec<String>),
+    Restrict(Vec<&'a str>),
 }
 
-/// What a rewrite point's reply means.
+/// What a rewrite point's reply means. Its text is borrowed from the parsed reply.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Rewrite {
+pub(crate) enum Rewrite<'a> {
     /// No change.
     Abstain,
-    /// Rewrite the request: the conversation JSON (`{"messages": [..], ..}`).
+    /// Rewrite the request: the replacement content document's bytes, opaque here.
     Replace(Vec<u8>),
     /// Refuse the request.
     Reject {
         status: Option<u16>,
-        message: String,
+        message: &'a str,
     },
 }
 
@@ -110,19 +121,20 @@ fn is_status_code(status: u16) -> bool {
 pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<sonic_rs::Value, Failure> {
     check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
-        return Err(cap_exceeded());
+        return Err(cap_exceeded().into());
     }
     if body.is_empty() {
-        return Err(format!("{ALIAS}: empty reply (HTTP status {status})"));
+        return Err(format!("{ALIAS}: empty reply (HTTP status {status})").into());
     }
     if exceeds_max_depth(body, MAX_REPLY_DEPTH) {
         return Err(format!(
             "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
             body.len()
-        ));
+        )
+        .into());
     }
     sonic_rs::from_slice(body)
-        .map_err(|_| format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len()))
+        .map_err(|_| format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len()).into())
 }
 
 /// Whether a `notify` was delivered: a 2xx or 3xx answer acknowledges delivery without following a redirect or
@@ -136,12 +148,13 @@ pub(crate) fn delivered(status: u16) -> Result<(), Failure> {
 
 fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
     if !is_status_code(status) {
-        return Err(format!(
-            "{ALIAS}: target answered no valid HTTP status (got {status})"
-        ));
+        return Err(format!("{ALIAS}: target answered no valid HTTP status (got {status})").into());
     }
     if (400..600).contains(&status) {
-        return Err(error_status(status));
+        return Err(Failure {
+            text: error_status(status),
+            status: Some(status),
+        });
     }
     if (300..400).contains(&status) {
         if accept_redirect {
@@ -149,26 +162,66 @@ fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
         }
         return Err(format!(
             "{ALIAS}: target answered a redirect that was not followed (HTTP status {status})"
-        ));
+        )
+        .into());
     }
     if !(200..300).contains(&status) {
-        return Err(format!(
-            "{ALIAS}: target answered a non-success HTTP status ({status})"
-        ));
+        return Err(
+            format!("{ALIAS}: target answered a non-success HTTP status ({status})").into(),
+        );
     }
     Ok(())
 }
 
 /// The failure for an error status (4xx/5xx), worded without the URL and with the canonical reason phrase (the
-/// FETCH answer carries none), cut to [`MAX_PHRASE_CHARS`].
+/// FETCH answer carries none).
 fn error_status(code: u16) -> String {
-    let (class, status) = match http::StatusCode::from_u16(code) {
-        Ok(c) if c.is_client_error() => ("client", c),
-        Ok(c) => ("server", c),
-        Err(_) => ("server", http::StatusCode::INTERNAL_SERVER_ERROR),
+    let class = if code < 500 { "client" } else { "server" };
+    // The registered phrases, as the `http` crate words them (a test holds the two equal).
+    let phrase = match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "<unknown status code>",
     };
-    let phrase: String = status.to_string().chars().take(MAX_PHRASE_CHARS).collect();
-    format!("{ALIAS}: target returned an error status: HTTP status {class} error ({phrase})")
+    format!("{ALIAS}: target returned an error status: HTTP status {class} error ({code} {phrase})")
 }
 
 /// The failure for a body past [`MAX_REPLY_BYTES`].
@@ -177,16 +230,12 @@ pub(crate) fn cap_exceeded() -> String {
 }
 
 /// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).
-fn reject_of(r: &sonic_rs::Value) -> (Option<u16>, String) {
+fn reject_of(r: &sonic_rs::Value) -> (Option<u16>, &str) {
     let status = r
         .get("status")
         .and_then(|s| s.as_i64())
         .and_then(|s| u16::try_from(s).ok());
-    let message = r
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .to_owned();
+    let message = r.get("message").and_then(|m| m.as_str()).unwrap_or("");
     (status, message)
 }
 
@@ -196,20 +245,12 @@ fn verb(v: Option<&sonic_rs::Value>) -> Option<&sonic_rs::Value> {
     v.filter(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
-/// A JSON array of candidate indices; any other member is a malformed decision.
-fn indices(v: &sonic_rs::Value) -> Option<Vec<u32>> {
-    v.as_array()?
-        .iter()
-        .map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
-        .collect()
-}
-
 /// Read a decision reply. Malformed decision fields fail the call so the configured failure policy applies; a
 /// reject or restrict always takes precedence.
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision, &'static str> {
+pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision<'_>, &'static str> {
     if !reply.is_object() {
         return Err(INVALID_REPLY);
     }
@@ -229,7 +270,7 @@ pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision, &'stat
             };
             let tag = tag.trim();
             if !tag.is_empty() {
-                kept.push(tag.to_owned());
+                kept.push(tag);
             }
         }
         return Ok(Decision::Restrict(kept));
@@ -253,13 +294,21 @@ pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision, &'stat
     Ok(order.map_or(Decision::Abstain, Decision::Prefer))
 }
 
-/// `Some(indices)` for an array of indices, `None` for an absent or null member, an error for anything else.
+/// `Some(indices)` for an array of candidate indices, `None` for an absent or null member, an error for anything
+/// else.
 fn optional_indices(v: Option<&sonic_rs::Value>) -> Result<Option<Vec<u32>>, &'static str> {
-    match v {
-        None => Ok(None),
-        Some(v) if v.is_null() => Ok(None),
-        Some(v) => indices(v).map(Some).ok_or(INVALID_DECISION),
-    }
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    v.as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
+                .collect()
+        })
+        .map(Some)
+        .ok_or(INVALID_DECISION)
 }
 
 /// Read a rewrite reply. A malformed requested rewrite fails the call; decision-only fields cannot discard a
@@ -267,7 +316,7 @@ fn optional_indices(v: Option<&sonic_rs::Value>) -> Result<Option<Vec<u32>>, &'s
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite, &'static str> {
+pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite<'_>, &'static str> {
     if !reply.is_object() {
         return Err(INVALID_REPLY);
     }
@@ -275,21 +324,31 @@ pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite, &'static
         let (status, message) = reject_of(r);
         return Ok(Rewrite::Reject { status, message });
     }
-    let Some(rewrite) = verb(reply.get("rewrite")) else {
-        if reply.get("abstain").is_some_and(|v| !v.is_boolean()) {
-            return Err(INVALID_DECISION);
+    match (
+        verb(reply.get("rewrite")),
+        verb(reply.get("rewrite_base64")),
+    ) {
+        (None, None) => {
+            if reply.get("abstain").is_some_and(|v| !v.is_boolean()) {
+                return Err(INVALID_DECISION);
+            }
+            Ok(Rewrite::Abstain)
         }
-        return Ok(Rewrite::Abstain);
-    };
-    let Some(messages) = rewrite.get("messages").and_then(|m| m.as_array()) else {
-        return Err(INVALID_REWRITE);
-    };
-    if messages.is_empty() {
-        return Ok(Rewrite::Abstain);
+        // The document is the plane's: this hook checks only that it is one (an object or an array) and
+        // passes its bytes on; the plane that declared the content type judges it.
+        (Some(doc), None) if doc.is_object() || doc.is_array() => sonic_rs::to_vec(doc)
+            .map(Rewrite::Replace)
+            .map_err(|_| INVALID_REWRITE),
+        (None, Some(encoded)) => {
+            use base64::Engine as _;
+            let text = encoded.as_str().ok_or(INVALID_REWRITE)?;
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map(Rewrite::Replace)
+                .map_err(|_| INVALID_REWRITE)
+        }
+        _ => Err(INVALID_REWRITE),
     }
-    sonic_rs::to_vec(rewrite)
-        .map(Rewrite::Replace)
-        .map_err(|_| INVALID_REWRITE)
 }
 
 fn head(verb: u32, reject_status: u32) -> Result<Reply, Full> {
@@ -316,7 +375,7 @@ fn reject(status: Option<u16>, message: &str) -> Result<Reply, Full> {
 }
 
 /// The records a decision answers with: VERDICT, then ORDER | RESTRICT* | MESSAGE.
-pub(crate) fn decision_answer(decision: &Decision) -> Result<Reply, Full> {
+pub(crate) fn decision_answer(decision: &Decision<'_>) -> Result<Reply, Full> {
     match decision {
         Decision::Abstain => abstain(),
         Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => abstain(),
@@ -345,7 +404,7 @@ fn ordered(verb: u32, order: &[u32]) -> Result<Reply, Full> {
 }
 
 /// The records a rewrite answers with: VERDICT, then REWRITE | MESSAGE.
-pub(crate) fn rewrite_answer(rewrite: &Rewrite) -> Result<Reply, Full> {
+pub(crate) fn rewrite_answer(rewrite: &Rewrite<'_>) -> Result<Reply, Full> {
     match rewrite {
         Rewrite::Abstain => abstain(),
         Rewrite::Reject { status, message } => reject(*status, message),

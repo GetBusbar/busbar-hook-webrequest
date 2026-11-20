@@ -10,6 +10,7 @@
 //! nothing is converted and nothing is written back.
 
 use base64::Engine as _;
+use busbar_plugin_abi::records::Full;
 use busbar_plugin_abi::secure::SecureVec;
 use percent_encoding::percent_decode;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
@@ -42,10 +43,11 @@ impl std::fmt::Debug for Target {
 }
 
 /// What `settled` writes back after `open` converted an older bag.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Converted {
-    /// The canonical bag: every key but `timeout_ms`, in the operator's order.
-    pub(crate) config: String,
+    /// The canonical bag: every key but `timeout_ms`, in the operator's order. It carries the url, so it is
+    /// guarded as the target is: wiped when it drops, and its debug form shows a length only.
+    pub(crate) config: SecureVec,
     /// The core `limits` fragment the key became (`{"timeout_ms": n}`), `None` for a `null` timeout.
     pub(crate) limits: Option<String>,
 }
@@ -94,24 +96,20 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
 
     let mut url: Option<&str> = None;
     let mut timeout = Timeout::Absent;
-    let (mut url_seen, mut timeout_seen) = (false, false);
-    // Every key but `timeout_ms`, as written: the canonical bag if the timeout converts.
-    let mut kept: Vec<(&str, String)> = Vec::new();
+    // Every member but `timeout_ms`: the canonical bag, written only if the timeout converts.
+    let mut kept: Vec<(&str, &sonic_rs::Value)> = Vec::new();
     let mut unknown: Vec<&str> = Vec::new();
     for (key, member) in object.iter() {
         match key {
             "url" => {
-                if std::mem::replace(&mut url_seen, true) {
+                let text = member.as_str().ok_or_else(shape_refused)?;
+                if url.replace(text).is_some() {
                     return Err(shape_refused());
                 }
-                let Some(text) = member.as_str() else {
-                    return Err(shape_refused());
-                };
-                url = Some(text);
-                kept.push((key, text_of(member)?));
+                kept.push((key, member));
             }
             "timeout_ms" => {
-                if std::mem::replace(&mut timeout_seen, true) {
+                if !matches!(timeout, Timeout::Absent) {
                     return Err(shape_refused());
                 }
                 timeout = if member.is_null() {
@@ -122,7 +120,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
             }
             other => {
                 unknown.push(other);
-                kept.push((key, text_of(member)?));
+                kept.push((key, member));
             }
         }
     }
@@ -180,25 +178,19 @@ fn storage_refused() -> String {
     format!("{ALIAS}: settings storage could not be allocated")
 }
 
-// The canonical serializer remains the existing Sonic String boundary until the shared guarded sink lands.
-fn text_of(member: &sonic_rs::Value) -> Result<String, String> {
-    sonic_rs::to_string(member).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))
-}
-
-/// `{"k":v,..}` over the kept members.
-fn bag(kept: &[(&str, String)]) -> Result<String, String> {
-    let mut out = vec![b'{'];
-    for (i, (key, member)) in kept.iter().enumerate() {
-        if i != 0 {
-            out.push(b',');
-        }
-        json::string(&mut out, key).map_err(|_| storage_refused())?;
-        out.push(b':');
-        out.extend_from_slice(member.as_bytes());
+/// `{"k":v,..}` over the kept members, in guarded storage. A member's own text still passes through sonic-rs's
+/// String until the shared guarded sink lands.
+fn bag(kept: &[(&str, &sonic_rs::Value)]) -> Result<SecureVec, String> {
+    let mut out = SecureVec::new();
+    let mut bag = json::Obj::open(&mut out).map_err(|_| storage_refused())?;
+    for (key, member) in kept {
+        let member = sonic_rs::to_string(*member)
+            .map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
+        bag.with(key, |out| out.extend(member.as_bytes()).map_err(|_| Full))
+            .map_err(|_| storage_refused())?;
     }
-    out.push(b'}');
-    // Every part is UTF-8.
-    Ok(String::from_utf8(out).unwrap_or_default())
+    bag.close().map_err(|_| storage_refused())?;
+    Ok(out)
 }
 
 /// The target for the operator's url text: syntax, scheme, credential ambiguity and the Basic credential.
@@ -212,19 +204,20 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
         return Err(format!("{ALIAS}: settings.url is required"));
     }
     let parsed = url::Url::parse(raw);
-    let shown = scheme_echo(raw, parsed.is_ok());
-    if let Some(refusal) = ambiguous(raw, parsed.as_ref().ok(), &shown) {
+    if let Some(refusal) = ambiguous(raw, parsed.as_ref().ok()) {
         return Err(refusal);
     }
     let mut url = parsed.map_err(|e| format!("{ALIAS}: settings.url is not a valid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
-            "{ALIAS}: settings.url must be an http:// or https:// URL (got '{shown}')"
+            "{ALIAS}: settings.url must be an http:// or https:// URL (got '{}')",
+            scheme_echo(raw, true)
         ));
     }
     if url.host().is_none() {
         return Err(format!(
-            "{ALIAS}: settings.url names no host (got '{shown}')"
+            "{ALIAS}: settings.url names no host (got '{}')",
+            scheme_echo(raw, true)
         ));
     }
     if url
@@ -293,14 +286,15 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
 /// unescaped `/`, `?` or `#`, which a parser reads as host `tok` and a path, so the credential would be dialled as
 /// a host. An `@` meant for the path is written `%40`. A url that does not parse and holds an `@` anywhere is
 /// refused the same way. Echoes nothing of the text but its scheme.
-fn ambiguous(raw: &str, parsed: Option<&url::Url>, shown: &str) -> Option<String> {
+fn ambiguous(raw: &str, parsed: Option<&url::Url>) -> Option<String> {
     let from_path = match parsed {
         Some(url) => &url[Position::BeforePath..],
         None => raw,
     };
     from_path.contains('@').then(|| {
         format!(
-            "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{shown}'); write an '@' meant for the path as %40"
+            "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{}'); write an '@' meant for the path as %40",
+            scheme_echo(raw, parsed.is_some())
         )
     })
 }

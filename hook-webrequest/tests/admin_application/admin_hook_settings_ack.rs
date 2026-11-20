@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use busbar_contract::json::{self, JsonValueTrait as _};
+
 use crate::root::test_plugins as plugins;
 
 #[tokio::test]
@@ -63,18 +65,12 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory =
         plugins::scratch("test_admin_v1_hook_settings_patch_commit_on_ack_and_schema-actual-store");
     let archive = plugins::signed(
@@ -83,27 +79,20 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -116,32 +105,39 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "admintok").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
     let rules = Arc::new(crate::root::door_steps::Rules::default())
         as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = busbar_kernel::appbuild::bootstrap_config_store(&config, &plugin_config)
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::min3_boot::fixture::open(&config, &plugin_config, rules.clone())
         .await
-        .expect("the actual Store opens the configuration authority");
-    let anchor = crate::root::real_store::core_over(anchor).await;
+        .expect("the actual Store opens the configuration authority")
+        .admit()
+        .await;
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay),
         HashSet::new(),
@@ -163,10 +159,9 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook is admitted and resolves through its alias"
     );
-    let env_for_warm = app.hook_env.clone();
     let router =
         busbar_kernel::build_router(crate::root::real_store::hydrated(Arc::new(app)).await);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,15 +170,15 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
     let client = reqwest::Client::new();
 
     let admin = |req: reqwest::RequestBuilder| {
-        req.header("x-admin-token", "admintok")
+        req.header("authorization", "Bearer admintok")
             .header("content-type", "application/json")
     };
 
     let created = admin(client.post(format!("http://{addr}/api/v1/admin/hooks")))
         .body(
-            serde_json::json!({
+            json::json!({
                 "name": "cfg-hook",
-                "config": {"kind": "gate", "module": "test-hook", "settings": {"url": "http://127.0.0.1:1/"}}
+                "config": {"kind": "gate", "module": "webrequest", "settings": {"url": "http://127.0.0.1:1/"}}
             })
             .to_string(),
         )
@@ -192,36 +187,28 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
         .unwrap();
     assert_eq!(created.status().as_u16(), 201);
 
-    let warm: busbar_kernel::config::HookCfg = serde_json::from_value(serde_json::json!({
-        "kind": "gate", "module": "test-hook", "settings": {"url": "http://127.0.0.1:1/", "timeout_ms": 40}
-    }))
-    .expect("hook cfg");
-    busbar_kernel::hooks::push_configure(&warm, "cfg-hook", 1, &env_for_warm)
-        .await
-        .expect("the actual admitted hook acknowledges configuration before PATCH");
+    // No configure push precedes the PATCH: the kernel no longer opens a hook into the App or pushes a
+    // configuration to it (engine dad4e6ebd1: hook status answers the desired side only, the native
+    // bindings are the only hook path), so the settings commit is the PATCH itself.
     let patched = admin(client.patch(format!(
         "http://{addr}/api/v1/admin/hooks/cfg-hook/settings"
     )))
-    .body(
-        serde_json::json!({"settings": {"url": "http://127.0.0.1:1/", "timeout_ms": 40}})
-            .to_string(),
-    )
+    .body(json::json!({"settings": {"url": "http://127.0.0.1:1/", "timeout_ms": 40}}).to_string())
     .send()
     .await
     .unwrap();
     assert_eq!(patched.status().as_u16(), 200, "{:?}", patched.text().await);
-    let got: serde_json::Value =
-        admin(client.get(format!("http://{addr}/api/v1/admin/hooks/cfg-hook")))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let got: json::Value = admin(client.get(format!("http://{addr}/api/v1/admin/hooks/cfg-hook")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
 
     assert_eq!(
         got["settings_keys"],
-        serde_json::json!(["timeout_ms", "url"]),
+        json::json!(["timeout_ms", "url"]),
         "committed settings visible as KEY NAMES: {got}"
     );
     assert!(
@@ -229,7 +216,7 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
         "the raw settings bag must never be on this wire: {got}"
     );
 
-    let schema: serde_json::Value =
+    let schema: json::Value =
         admin(client.get(format!("http://{addr}/api/v1/admin/hooks/cfg-hook/schema")))
             .send()
             .await
@@ -239,12 +226,12 @@ async fn test_admin_v1_hook_settings_patch_commit_on_ack_and_schema() {
             .unwrap();
     assert_eq!(
         schema["schema"]["properties"]["timeout_ms"]["type"],
-        serde_json::json!(["integer", "null"]),
+        json::json!(["integer", "null"]),
         "describe schema extracted, single nest: {schema}"
     );
     let timeout = &schema["schema"]["properties"]["timeout_ms"];
     assert_eq!(timeout["minimum"], 0);
-    assert_eq!(timeout["maximum"], serde_json::json!(u64::MAX));
+    assert_eq!(timeout["maximum"], json::json!(u64::MAX));
     assert_eq!(timeout["x-busbar-integer-token"], "unsigned");
 
     handle.abort();

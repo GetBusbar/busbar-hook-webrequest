@@ -4,6 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use busbar_contract::json::{self, JsonContainerTrait as _, JsonValueTrait as _};
+
 use crate::root::test_plugins as plugins;
 
 #[tokio::test]
@@ -63,18 +65,12 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory =
         plugins::scratch("test_admin_v1_config_versions_rollback_and_diff-actual-store");
     let archive = plugins::signed(
@@ -83,27 +79,20 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -116,39 +105,46 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "admintok").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
     document["plugins"] = crate::root::test_plugins::config_document(
         &crate::root::test_plugins::trusted_config(&directory),
     );
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
     let config_path = directory.join("config.json");
     let providers_path = directory.join("providers.json");
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    std::fs::write(&config_path, json::to_vec_pretty(&document).unwrap()).unwrap();
     std::fs::write(&providers_path, b"{}").unwrap();
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
     let rules = Arc::new(crate::root::door_steps::Rules::default())
         as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = busbar_kernel::appbuild::bootstrap_config_store(&config, &plugin_config)
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::min3_boot::fixture::open(&config, &plugin_config, rules.clone())
         .await
-        .expect("the actual Store opens the configuration authority");
-    let anchor = crate::root::real_store::core_over(anchor).await;
+        .expect("the actual Store opens the configuration authority")
+        .admit()
+        .await;
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay.clone()),
         HashSet::new(),
@@ -170,7 +166,7 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook is admitted and resolves through its alias"
     );
     let app = Arc::new(app);
@@ -184,11 +180,11 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
     let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let client = reqwest::Client::new();
 
-    let admin = |req: reqwest::RequestBuilder| req.header("x-admin-token", "admintok");
+    let admin = |req: reqwest::RequestBuilder| req.header("authorization", "Bearer admintok");
 
-    let body = serde_json::json!({
+    let body = json::json!({
         "name": "rbk",
-        "config": {"kind": "tap", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}}
+        "config": {"kind": "tap", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}}
     });
     let created = admin(client.post(format!("http://{addr}/api/v1/admin/hooks")))
         .header("content-type", "application/json")
@@ -203,7 +199,7 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
         .unwrap();
     assert_eq!(deleted.status().as_u16(), 204);
 
-    let versions: serde_json::Value =
+    let versions: json::Value =
         admin(client.get(format!("http://{addr}/api/v1/admin/config/versions")))
             .send()
             .await
@@ -220,7 +216,7 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
         .contains("hook.delete hook:rbk"));
     assert_eq!(list[0]["principal"], "admin");
 
-    let diff: serde_json::Value = admin(client.get(format!(
+    let diff: json::Value = admin(client.get(format!(
         "http://{addr}/api/v1/admin/config/diff?from=1&to=2"
     )))
     .send()
@@ -233,12 +229,12 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
 
     let rb = admin(client.post(format!("http://{addr}/api/v1/admin/config/rollback")))
         .header("content-type", "application/json")
-        .body(serde_json::json!({"version": 1}).to_string())
+        .body(json::json!({"version": 1}).to_string())
         .send()
         .await
         .unwrap();
     assert_eq!(rb.status().as_u16(), 200);
-    let rb_body: serde_json::Value = rb.json().await.unwrap();
+    let rb_body: json::Value = rb.json().await.unwrap();
     assert_eq!(rb_body["restored_version"], 1);
     assert_eq!(rb_body["config_version"], 3);
     let restored = admin(client.get(format!("http://{addr}/api/v1/admin/hooks/rbk")))
@@ -253,7 +249,7 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
 
     let missing = admin(client.post(format!("http://{addr}/api/v1/admin/config/rollback")))
         .header("content-type", "application/json")
-        .body(serde_json::json!({"version": 999}).to_string())
+        .body(json::json!({"version": 999}).to_string())
         .send()
         .await
         .unwrap();
@@ -261,7 +257,7 @@ async fn test_admin_v1_config_versions_rollback_and_diff() {
     let stale = admin(client.post(format!("http://{addr}/api/v1/admin/config/rollback")))
         .header("content-type", "application/json")
         .header("if-match", "\"0\"")
-        .body(serde_json::json!({"version": 1}).to_string())
+        .body(json::json!({"version": 1}).to_string())
         .send()
         .await
         .unwrap();
@@ -329,18 +325,12 @@ async fn test_admin_v1_config_plane_golden_path() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory = plugins::scratch("test_admin_v1_config_plane_golden_path-actual-store");
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
@@ -348,27 +338,20 @@ async fn test_admin_v1_config_plane_golden_path() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -381,39 +364,46 @@ async fn test_admin_v1_config_plane_golden_path() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "t").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
     document["plugins"] = crate::root::test_plugins::config_document(
         &crate::root::test_plugins::trusted_config(&directory),
     );
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
     let config_path = directory.join("config.json");
     let providers_path = directory.join("providers.json");
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    std::fs::write(&config_path, json::to_vec_pretty(&document).unwrap()).unwrap();
     std::fs::write(&providers_path, b"{}").unwrap();
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
     let rules = Arc::new(crate::root::door_steps::Rules::default())
         as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = busbar_kernel::appbuild::bootstrap_config_store(&config, &plugin_config)
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::min3_boot::fixture::open(&config, &plugin_config, rules.clone())
         .await
-        .expect("the actual Store opens the configuration authority");
-    let anchor = crate::root::real_store::core_over(anchor).await;
+        .expect("the actual Store opens the configuration authority")
+        .admit()
+        .await;
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay.clone()),
         HashSet::new(),
@@ -435,7 +425,7 @@ async fn test_admin_v1_config_plane_golden_path() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook is admitted and resolves through its alias"
     );
     let app = Arc::new(app);
@@ -454,11 +444,11 @@ async fn test_admin_v1_config_plane_golden_path() {
         let (c, url) = (c.clone(), format!("{base}{p}"));
         async move {
             c.get(url)
-                .header("x-admin-token", "t")
+                .header("authorization", "Bearer t")
                 .send()
                 .await
                 .unwrap()
-                .json::<serde_json::Value>()
+                .json::<json::Value>()
                 .await
                 .unwrap()
         }
@@ -478,11 +468,11 @@ async fn test_admin_v1_config_plane_golden_path() {
 
     let created = c
         .post(format!("{base}/api/v1/admin/hooks"))
-        .header("x-admin-token", "t")
+        .header("authorization", "Bearer t")
         .header("content-type", "application/json")
         .body(
-            serde_json::json!({"name": name, "config":
-                    {"kind": "gate", "module": "test-hook", "settings": {"url":"http://127.0.0.1:1/"}, "global": true}})
+            json::json!({"name": name, "config":
+                    {"kind": "gate", "module": "webrequest", "settings": {"url":"http://127.0.0.1:1/"}, "global": true}})
             .to_string(),
         )
         .send()
@@ -513,7 +503,7 @@ async fn test_admin_v1_config_plane_golden_path() {
 
     let deleted = c
         .delete(format!("{base}/api/v1/admin/hooks/{name}"))
-        .header("x-admin-token", "t")
+        .header("authorization", "Bearer t")
         .send()
         .await
         .unwrap();
@@ -596,18 +586,12 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
     busbar_kernel::snapshot::init_for_test(std::time::Duration::from_secs(3600));
     crate::dist_root_install::install();
     let store_library = crate::root::test_plugins::application_store_library();
-    let statement = busbar_plugin_loader::dispatch::rendering_of_library(&store_library)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store exports its statement");
-    let module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the Store statement is valid")
-        .name;
-    let mut manifest = plugins::manifest(
+    let module = crate::root::test_plugins::native_image(&store_library).name;
+    let manifest = crate::root::test_plugins::native_manifest(
         "store",
-        &module,
+        &store_library,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    manifest.statement = Some(hex::encode(statement));
     let directory =
         plugins::scratch("test_admin_v1_config_apply_preserves_the_persisted_overlay-actual-store");
     let archive = plugins::signed(
@@ -616,27 +600,20 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
         &std::fs::read(store_library).expect("the actual Store artifact reads"),
     );
     std::fs::write(directory.join("store.tar.gz"), archive).expect("stage the actual Store");
-    let settings: serde_json::Value =
-        crate::root::test_plugins::application_store_settings(&directory);
+    let settings: json::Value = crate::root::test_plugins::application_store_settings(&directory);
     assert!(
         settings.is_object(),
         "the actual Store settings are an object"
     );
-    let hook_path = plugins::cdylib_path("busbar_hook_webrequest_plugin")
-        .expect("the actual built webrequest hook product is required");
-    let hook_statement = busbar_plugin_loader::dispatch::rendering_of_library(&hook_path)
-        .expect("actual hook statement reads")
-        .expect("the actual hook states its door");
-    let hook_module = busbar_contract::abi::mechanism::rendering::read(&hook_statement)
-        .expect("valid actual hook statement")
-        .name;
-    let mut hook_manifest = plugins::manifest(
+    let hook_path = std::path::PathBuf::from(
+        std::env::var_os("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB")
+            .expect("BUSBAR_TEST_HOOK_WEBREQUEST_CDYLIB names the actual webrequest hook image"),
+    );
+    let hook_manifest = crate::root::test_plugins::native_manifest(
         "hook",
-        &hook_module,
+        &hook_path,
         crate::root::test_plugins::FIXTURE_PUBLISHER,
     );
-    hook_manifest.alias = "test-hook".to_string();
-    hook_manifest.statement = Some(hex::encode(hook_statement));
     let archive = plugins::signed(
         &crate::dist_root_install::release_key(),
         hook_manifest,
@@ -649,39 +626,46 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
     std::fs::write(&signing_key, hex::encode([9u8; 32])).expect("write the test signing input");
     std::fs::write(&operator_token, "admintok").expect("write the test operator input");
     let operator = busbar_kernel::config::operator_provider();
-    let mut document = serde_json::json!({
+    let mut document = json::json!({
         "providers": {},
         "models": {},
         "auth": { "chain": [], "admin_auth": [operator], "signing_key": { "file": signing_key } },
         "store": { "module": module, "settings": settings },
-        "advanced": { "allow_destinations": ["127.0.0.1"] },
+        "advanced": {  },
         "identity-providers": {},
     });
     document["plugins"] = crate::root::test_plugins::config_document(
         &crate::root::test_plugins::trusted_config(&directory),
     );
-    document["identity-providers"][operator] = serde_json::json!({
-        "module": operator, "token": { "file": operator_token },
+    document["identity-providers"][operator] = json::json!({
+        "module": operator, "settings": { "sha256": crate::root::test_plugins::sha256(&std::fs::read(&operator_token).unwrap()) },
     });
     let config_path = directory.join("config.json");
     let providers_path = directory.join("providers.json");
-    std::fs::write(&config_path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    std::fs::write(&config_path, json::to_vec_pretty(&document).unwrap()).unwrap();
     std::fs::write(&providers_path, b"{}").unwrap();
-    let deploy = busbar_kernel::config::deploy_from_deserializer(document)
-        .expect("the actual admin deployment parses");
+    let deploy = busbar_kernel::config::deploy_from_deserializer(
+        &document,
+        &crate::root::boot::axis_test_grammar(),
+    )
+    .expect("the actual admin deployment parses");
     let config = busbar_kernel::config::resolve(&deploy, &Default::default())
         .expect("the actual admin deployment resolves");
     let rules = Arc::new(crate::root::door_steps::Rules::default())
         as Arc<dyn busbar_kernel::appbuild::RootRules>;
     let plugin_config = crate::root::test_plugins::trusted_config(&directory);
-    let anchor = busbar_kernel::appbuild::bootstrap_config_store(&config, &plugin_config)
+    let crate::root::min3_boot::fixture::Admitted {
+        core: anchor,
+        rules,
+    } = crate::root::min3_boot::fixture::open(&config, &plugin_config, rules.clone())
         .await
-        .expect("the actual Store opens the configuration authority");
-    let anchor = crate::root::real_store::core_over(anchor).await;
+        .expect("the actual Store opens the configuration authority")
+        .admit()
+        .await;
     let overlay = busbar_kernel::config::overlay::OverlayStore::from_core(anchor.clone())
         .expect("the actual Store supports conditional configuration records");
     let (app, rotate, limits) = busbar_kernel::appbuild::build_app_from_config_with_store(
-        config,
+        crate::root::test_plugins::plaintext_listeners(config),
         plugin_config,
         Some(overlay.clone()),
         HashSet::new(),
@@ -703,7 +687,7 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
         rotate.await;
     }
     assert!(
-        app.hook_env.registry.resolve("test-hook").is_some(),
+        app.plugin_registry.resolve("webrequest").is_some(),
         "the actual signed hook is admitted and resolves through its alias"
     );
     let app = Arc::new(app);
@@ -721,10 +705,10 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
         let c = client.clone();
         async move {
             c.post(format!("http://{addr}/api/v1/admin/groups"))
-                .header("x-admin-token", "admintok")
+                .header("authorization", "Bearer admintok")
                 .header("content-type", "application/json")
                 .body(
-                    serde_json::json!({
+                    json::json!({
                         "name": name,
                         "config": {"limits": [{"requests": 10, "per": "minute"}]}
                     })
@@ -741,9 +725,9 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
 
     let applied = client
         .post(format!("http://{addr}/api/v1/admin/config/apply"))
-        .header("x-admin-token", "admintok")
+        .header("authorization", "Bearer admintok")
         .header("content-type", "application/json")
-        .body(serde_json::json!({"config": {"providers": {}, "models": {}, "store": {"module": module, "settings": settings}, "plugins": crate::root::test_plugins::config_document(&crate::root::test_plugins::trusted_config(&directory))}}).to_string())
+        .body(json::json!({"config": {"providers": {}, "models": {}, "store": {"module": module, "settings": settings}, "plugins": crate::root::test_plugins::config_document(&crate::root::test_plugins::trusted_config(&directory))}}).to_string())
         .send()
         .await
         .unwrap();
@@ -753,7 +737,7 @@ async fn test_admin_v1_config_apply_preserves_the_persisted_overlay() {
 
     let got = client
         .get(format!("http://{addr}/api/v1/admin/groups/api_team"))
-        .header("x-admin-token", "admintok")
+        .header("authorization", "Bearer admintok")
         .send()
         .await
         .unwrap();
