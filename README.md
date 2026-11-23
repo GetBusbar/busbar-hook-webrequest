@@ -38,6 +38,13 @@ kind ABI, layout, statement and declared needs.
   exchange is the same (`{op, ...projection}` POST → a
   `{order|abstain|reject|restrict|rewrite}` reply); the projection is now the generic
   hook view (see "Differences from 1.5.5").
+- **Output screening.** A POST with `"op":"decide"` and `"stage":{"at":"output"}` asks the
+  operator service to screen the plane's output before delivery. Read the declared type from
+  `request.content_type` and the document from `request.content` (JSON) or
+  `request.content_base64` (base64-encoded bytes). Screen the whole document, including reasoning
+  text. Return `{"abstain":true}` to allow it or a rejection such as
+  `{"reject":{"status":403,"message":"Output refused"}}` if screening fails or the service
+  cannot screen the document. Core refuses other verdicts at this stage.
 - **Failures are failures.** A `decide` or `transform` whose forward fails (transport, timeout,
   a non-2xx status (including a redirect or 600–999), an empty reply (a `204` included),
   or an oversize, over-deep or not-JSON reply) FAILS the hook, so the hook binding's `on_error` applies. A reply
