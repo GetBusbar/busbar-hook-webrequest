@@ -9,6 +9,10 @@
 //!
 //! The envelope's keys are written in byte order with `op` last, and an optional member is present exactly when
 //! its record or presence bit is. [`View`] reads the records; [`write`] writes the JSON.
+//!
+//! An output gate receives a `decide` envelope with `stage.at` set to `"output"`.
+//! As on input, `request.content_type` names the plane's document type. JSON travels
+//! verbatim in `request.content` and other bytes travel in `request.content_base64`.
 
 use std::collections::BTreeMap;
 
@@ -296,9 +300,6 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
         ctx.close()
     })?;
     env.with("request", |out| request_json(out, &view, json_content))?;
-    // The stage object exists exactly for a stage this image names (STAGE_CANDIDATE, STAGE_ROUTING,
-    // STAGE_RESPONSE). The host never sends an image a stage its hook version lacks, so the absent arm is
-    // unreachable by contract; it writes no `stage` member rather than a guessed word.
     if let Some(at) = view.stage.and_then(stage_word) {
         env.with("stage", |out| stage_json(out, &view, at))?;
     }
@@ -443,6 +444,7 @@ fn stage_word(stage: u64) -> Option<&'static str> {
         hook::STAGE_CANDIDATE => Some("candidate"),
         hook::STAGE_ROUTING => Some("routing"),
         hook::STAGE_RESPONSE => Some("response"),
+        hook::STAGE_OUTPUT => Some("output"),
         _ => None,
     }
 }
