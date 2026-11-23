@@ -28,7 +28,7 @@ fn candidate(v: &mut Reply, index: u32, member: &str, tail: impl FnOnce(&mut Rep
         error_rate_ppm: 0,
         breaker: 0,
         rate_headroom_ppm: 0,
-        _r: 0,
+        latency_p95_ms: 0,
         weight: 1,
         available_concurrency: 2,
     };

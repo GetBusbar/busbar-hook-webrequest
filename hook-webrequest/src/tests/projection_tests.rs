@@ -27,7 +27,7 @@ fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
         error_rate_ppm: 0,
         breaker: 0,
         rate_headroom_ppm: 0,
-        _r: 0,
+        latency_p95_ms: 0,
         weight: 1,
         available_concurrency: 4,
     };
@@ -90,7 +90,7 @@ fn full_view() -> Reply {
             error_rate_ppm: 0,
             breaker: 0,
             rate_headroom_ppm: 750_000,
-            _r: 0,
+            latency_p95_ms: 0,
             weight: 2,
             available_concurrency: 16,
         };
