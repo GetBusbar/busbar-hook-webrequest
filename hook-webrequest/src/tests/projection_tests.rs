@@ -197,8 +197,7 @@ fn a_stage_tap_writes_the_stage_object_and_only_then() {
     );
 }
 
-/// Each of the three stages is named by its constant and projected as its word; a number that
-/// is no stage of this hook version writes no `stage` member at all.
+/// The tap stages project their words. An unknown stage omits the stage member.
 #[test]
 fn each_stage_constant_projects_its_own_word_and_an_unknown_stage_projects_none() {
     for (stage, word) in [
@@ -213,9 +212,32 @@ fn each_stage_constant_projects_its_own_word_and_an_unknown_stage_projects_none(
             "{stage}: {notify}"
         );
     }
-    for stage in [0, 4, u64::MAX] {
+    for stage in [0, hook::STAGE_OUTPUT + 1, u64::MAX] {
         let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
         assert!(!text(Op::Notify, &v).contains("\"stage\""), "{stage}");
+    }
+}
+
+#[test]
+fn an_output_decide_forwards_the_typed_document_in_the_request() {
+    for (content_type, document, member) in [
+        (
+            "doc.v1+json",
+            br#"{"text":"answer"}"#.as_slice(),
+            r#""content":{"text":"answer"}"#,
+        ),
+        ("doc.v1", &[0xff, 0x00], r#""content_base64":"/wA=""#),
+    ] {
+        let mut v = Reply::new();
+        v.put_fact(hook::S_STAGE, hook::STAGE_OUTPUT).unwrap();
+        v.put_fact_text(hook::S_CONTENT_TYPE, content_type).unwrap();
+        v.put(htag::CONTENT, document).unwrap();
+        assert_eq!(
+            text(Op::Decide, &v),
+            format!(
+                r#"{{"candidates":[],"context":{{}},"request":{{{member},"content_type":"{content_type}","fields":{{}}}},"stage":{{"at":"output"}},"op":"decide"}}"#
+            )
+        );
     }
 }
 
