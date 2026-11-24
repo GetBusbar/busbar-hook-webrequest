@@ -23,6 +23,7 @@ use busbar_plugin_abi::secure::{SecureVec, Tail};
 use std::io::Write as _;
 
 use crate::json::{self, array, Obj};
+use crate::ALIAS;
 
 /// Which decision point the projection is for: the `op` the envelope carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +129,7 @@ impl From<Bad> for Fail {
             Bad::Rec(e) => Fail::from(e),
             Bad::Twice(what) => Fail::failed_because(
                 failed::F_PROTOCOL,
-                format!("webrequest: the view states one {what} key twice"),
+                format!("{ALIAS}: the view states one {what} key twice"),
             ),
         }
     }
@@ -327,7 +328,7 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
         request_json(out, &view, json_content.is_some())
     })?;
     // The stage object exists exactly for a stage this image names (STAGE_CANDIDATE, STAGE_ROUTING,
-    // STAGE_RESPONSE). The host never sends an image a stage its hook version lacks, so the absent arm is
+    // STAGE_RESPONSE, STAGE_OUTPUT). The host never sends an image a stage its hook version lacks, so the absent arm is
     // unreachable by contract; it writes no `stage` member rather than a guessed word.
     if let Some(at) = view.stage.and_then(stage_word) {
         env.with("stage", |out| stage_json(out, &view, at))?;

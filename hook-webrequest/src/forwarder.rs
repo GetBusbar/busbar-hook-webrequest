@@ -6,7 +6,7 @@
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::hook::{self, Hook};
 use busbar_plugin_abi::host::{level, Host, HostExt as _};
-use busbar_plugin_abi::need::need::{fetch, Fetch, Fetched, NeedErr};
+use busbar_plugin_abi::need::need::{fetch, fetch_status, Fetch, Fetched, NeedErr};
 use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out, Reply};
@@ -98,7 +98,7 @@ impl Hook for Webrequest {
         // The POST body is wiped and released as soon as the FETCH has answered.
         let sent = {
             let body = view.with(|bytes| projection::write(op, bytes))?;
-            self.forward(&body).await
+            self.forward(op, &body).await
         };
         if op == Op::Notify {
             // Fire and forget: a tap can never delay or fail the served request.
@@ -130,31 +130,43 @@ impl Hook for Webrequest {
 
 impl Webrequest {
     /// POST `body` to the target. Core serves the FETCH under the loopback-allowed egress class, applies the
-    /// instance's `limits.timeout_ms` and never follows a redirect on the plugin's behalf.
-    async fn forward(&self, body: &[u8]) -> Result<Fetched, NeedErr> {
-        // The credential is the last header, sent only when the url carried one.
-        let basic = self.target.authorization.as_deref();
-        let headers: [(&str, &[u8]); 3] = [
-            ("content-type", b"application/json"),
-            ("accept", b"*/*"),
-            ("authorization", basic.unwrap_or_default()),
-        ];
+    /// instance's `limits.timeout_ms` and never follows a redirect on the plugin's behalf. A `notify` reads only
+    /// the status (a status-only FETCH, no body limit): its answer carries no meaning, so a large body is no drop.
+    async fn forward(&self, op: Op, body: &[u8]) -> Result<Fetched, NeedErr> {
+        let (headers, sent) = headers(self.target.authorization.as_deref());
+        let tap = op == Op::Notify;
         let request = Fetch {
             method: "POST",
             url: std::str::from_utf8(&self.target.url).map_err(|_| NeedErr::Invalid)?,
-            headers: &headers[..2 + usize::from(basic.is_some())],
+            headers: &headers[..sent],
             body,
-            max_body: MAX_REPLY_BYTES as u64,
+            // A status-only FETCH states no limit (one that does is refused INVALID).
+            max_body: if tap { 0 } else { MAX_REPLY_BYTES as u64 },
             trust: TrustHandle::NONE,
             cert: None,
             egress: egress::LOOPBACK_ALLOWED,
         };
-        fetch(&request).await
+        if tap {
+            fetch_status(&request).await
+        } else {
+            fetch(&request).await
+        }
     }
 }
 
+/// The request headers and how many of them are sent: the credential is the last, sent only when the url
+/// carried one.
+pub(crate) fn headers(basic: Option<&[u8]>) -> ([(&'static str, &[u8]); 3], usize) {
+    let all: [(&'static str, &[u8]); 3] = [
+        ("content-type", b"application/json"),
+        ("accept", b"*/*"),
+        ("authorization", basic.unwrap_or_default()),
+    ];
+    (all, 2 + usize::from(basic.is_some()))
+}
+
 /// The text a transport failure is worded in: a fixed prefix, never the target.
-fn transport_text(e: NeedErr) -> String {
+pub(crate) fn transport_text(e: NeedErr) -> String {
     match e {
         NeedErr::Limit => reply::cap_exceeded(),
         _ => format!("{ALIAS}: request failed: error sending request"),
@@ -163,7 +175,7 @@ fn transport_text(e: NeedErr) -> String {
 
 /// A failed FETCH as the hook failing: the failure's facts (`Fail::from`) under this plugin's words and number,
 /// so the hook binding's `on_error` applies.
-fn forward_failed(e: NeedErr) -> Fail {
+pub(crate) fn forward_failed(e: NeedErr) -> Fail {
     let base = Fail::from(e);
     let text = transport_text(e);
     let fail = if base.status() == Status::REFUSED {

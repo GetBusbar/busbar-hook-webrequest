@@ -181,3 +181,20 @@ fn generic_view_rewrite_is_an_opaque_document() {
         assert!(lower_rewrite(&json(bad)).is_err(), "{bad}");
     }
 }
+
+/// Content that only starts like JSON is not JSON: it travels as base64, so the envelope stays one JSON document.
+#[test]
+fn generic_view_content_that_only_looks_like_json_travels_as_base64() {
+    for (content, encoded) in [(&b"{\"a\":"[..], "eyJhIjo="), (&b"[1,"[..], "WzEs")] {
+        let body = text(Op::Decide, &generic_view(content));
+        assert!(
+            body.contains(&format!(r#""content_base64":"{encoded}""#)),
+            "{body}"
+        );
+        assert!(!body.contains(r#""content":"#), "{body}");
+        assert!(
+            sonic_rs::from_str::<sonic_rs::Value>(&body).is_ok(),
+            "{body}"
+        );
+    }
+}

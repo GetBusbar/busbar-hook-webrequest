@@ -8,9 +8,9 @@
 //! through the SDK's test host, that the refusals `settings::target` gives today stop `check` and `open` with
 //! R_CONFIG, carry nothing of the credential, and leave no FETCH.
 //!
-//! `a_control_character_in_the_url_credential_is_refused` is EXPECTED RED: webrequest does not refuse an ASCII
-//! control character in either half of the userinfo (it percent-decodes to valid UTF-8, so `basic_authorization`
-//! encodes it), which RFC 7617 forbids and export-otlp refuses. The proposed single rule adds it here too.
+//! `a_control_character_in_the_url_credential_is_refused` pins the same for an ASCII control character in either
+//! half of the userinfo (percent-encoded, it decodes to valid UTF-8): RFC 7617 forbids it, and `basic_authorization`
+//! refuses it as export-otlp does.
 
 use busbar_hook_webrequest_plugin::PLUGIN;
 use busbar_plugin_abi::fail::refused::R_CONFIG;

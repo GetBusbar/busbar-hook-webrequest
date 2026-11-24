@@ -21,7 +21,7 @@ use crate::ALIAS;
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 /// Maximum JSON nesting depth accepted in a reply (busbar's `MAX_JSON_DEPTH`, a security floor).
-const MAX_REPLY_DEPTH: usize = 128;
+pub(crate) const MAX_REPLY_DEPTH: usize = 128;
 
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
 const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
@@ -277,7 +277,7 @@ pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision<'_>, &'
     }
     let order = optional_indices(reply.get("order"))?;
     let prioritize = optional_indices(reply.get("prioritize"))?;
-    let abstain = match reply.get("abstain") {
+    let abstain = match reply.get("abstain").filter(|v| !v.is_null()) {
         None => false,
         Some(v) => v.as_bool().ok_or(INVALID_DECISION)?,
     };
@@ -329,7 +329,10 @@ pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite<'_>, &'st
         verb(reply.get("rewrite_base64")),
     ) {
         (None, None) => {
-            if reply.get("abstain").is_some_and(|v| !v.is_boolean()) {
+            if reply
+                .get("abstain")
+                .is_some_and(|v| !v.is_null() && !v.is_boolean())
+            {
                 return Err(INVALID_DECISION);
             }
             Ok(Rewrite::Abstain)

@@ -243,9 +243,18 @@ fn control_refused() -> String {
 }
 
 /// Whether the authority as written holds a userinfo with a raw tab, CR or LF, which the URL parser silently drops.
+///
+/// For `http`/`https` the parser skips any run of `/` and `\` after the scheme's `:` (`https:///`, `https:\\`,
+/// `https:/` and `https:` all name the same authority), so the authority starts after the last slash of that
+/// run, not after a literal `://`. A control character inside the run is dropped with it and is no userinfo.
 fn dropped_userinfo_control(raw: &str) -> bool {
-    let rest = raw.split_once("://").map_or(raw, |(_, rest)| rest);
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let rest = raw.split_once(':').map_or(raw, |(_, rest)| rest);
+    let lead = rest.len() - rest.trim_start_matches(['/', '\\', '\t', '\r', '\n']).len();
+    let start = rest[..lead].rfind(['/', '\\']).map_or(0, |at| at + 1);
+    let authority = rest[start..]
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
     authority.contains('@') && authority.contains(['\t', '\r', '\n'])
 }
 

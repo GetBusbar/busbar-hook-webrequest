@@ -293,3 +293,72 @@ fn only_an_error_status_states_a_backend_status() {
         );
     }
 }
+
+/// Only 2xx carries a reply and only 2xx/3xx delivers a tap: 1xx, 600-999 and a number that is no status fail.
+#[test]
+fn the_status_rule_holds_at_its_edges() {
+    for code in [200, 299] {
+        assert!(interpret(code, b"{}").is_ok(), "{code}");
+    }
+    for code in [100, 199, 300, 399, 600, 999, 1000, u16::MAX] {
+        assert!(interpret(code, b"{}").is_err(), "{code}");
+    }
+    for code in [100, 199, 600, 999, 1000] {
+        assert!(delivered(code).is_err(), "{code}");
+    }
+    assert_eq!(
+        interpret(999, b"{}").unwrap_err().text,
+        "webrequest: target answered a non-success HTTP status (999)"
+    );
+    assert_eq!(
+        interpret(1000, b"{}").unwrap_err().text,
+        "webrequest: target answered no valid HTTP status (got 1000)"
+    );
+}
+
+/// A reply of exactly the cap and exactly the depth limit is read; one byte or one level more is refused.
+#[test]
+fn the_body_cap_and_the_depth_guard_admit_their_limit() {
+    let at_cap = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_REPLY_BYTES - 8));
+    assert_eq!(at_cap.len(), MAX_REPLY_BYTES);
+    assert!(ok(at_cap.as_bytes()).is_ok());
+    let past_cap = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_REPLY_BYTES - 7));
+    assert_eq!(ok(past_cap.as_bytes()).unwrap_err().text, cap_exceeded());
+    let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert!(!exceeds_max_depth(
+        nest(MAX_REPLY_DEPTH).as_bytes(),
+        MAX_REPLY_DEPTH
+    ));
+    assert!(exceeds_max_depth(
+        nest(MAX_REPLY_DEPTH + 1).as_bytes(),
+        MAX_REPLY_DEPTH
+    ));
+    assert!(ok(nest(MAX_REPLY_DEPTH + 1).as_bytes())
+        .unwrap_err()
+        .text
+        .contains("max nesting depth"));
+}
+
+/// Inside a string an escaped quote does not end it and an escaped backslash does not escape the closing quote.
+#[test]
+fn the_depth_scan_reads_string_escapes() {
+    assert!(!exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
+    assert!(exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
+}
+
+/// `"abstain": null` is not stated, as every other optional member's null is.
+#[test]
+fn a_null_abstain_is_not_stated() {
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":null}"#)),
+        Ok(Decision::Abstain)
+    );
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":null,"order":[1,0]}"#)),
+        Ok(Decision::Prefer(vec![1, 0]))
+    );
+    assert_eq!(
+        lower_rewrite(&json(r#"{"abstain":null}"#)),
+        Ok(Rewrite::Abstain)
+    );
+}

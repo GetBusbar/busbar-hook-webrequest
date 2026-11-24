@@ -213,3 +213,35 @@ fn url_credential_refusals_are_pinned_word_for_word() {
     // base64("user:p:ss")
     assert_eq!(t.authorization.as_deref(), Some(&b"Basic dXNlcjpwOnNz"[..]));
 }
+
+/// The parser drops a raw tab, CR or LF wherever it stands, and for http(s) skips any run of `/` and `\` after the
+/// scheme: a control character in the userinfo is refused however the slashes are written, and one dropped with
+/// the slashes or written outside the authority is not a credential's.
+#[test]
+fn a_raw_control_in_the_userinfo_is_refused_however_the_slashes_are_written() {
+    const CONTROL: &str = "webrequest: settings.url userinfo holds a control character, which Basic authorization cannot carry (RFC 7617)";
+    for url in [
+        "https://user:pa\tss@h.example/x",
+        "https:///user:pa\tss@h.example/x",
+        "https:/user:pa\tss@h.example/x",
+        "https:user:pa\tss@h.example/x",
+        "https:\\\\user:pa\nss@h.example/x",
+        "https://\tuser:pass@h.example/x",
+        "http:////user:pa\rss@127.0.0.1/x",
+    ] {
+        assert_eq!(target(url).err().as_deref(), Some(CONTROL), "{url:?}");
+    }
+    // base64("user:pass")
+    for url in [
+        "https:///user:pass@h.example/x",
+        "https:/\t/user:pass@h.example/x",
+    ] {
+        let t = target(url).unwrap_or_else(|e| panic!("{url:?}: {e}"));
+        assert_eq!(
+            t.authorization.as_deref(),
+            Some(&b"Basic dXNlcjpwYXNz"[..]),
+            "{url:?}"
+        );
+    }
+    assert!(target("https:///h.example/a\tb").is_ok());
+}
