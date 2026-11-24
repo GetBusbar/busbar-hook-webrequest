@@ -15,12 +15,12 @@
 //! verbatim in `request.content` and other bytes travel in `request.content_base64`.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 
 use busbar_plugin_abi::fail::{failed, Fail};
 use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec, CostTermRec};
 use busbar_plugin_abi::records::{tag, FactRec, FactTextRec, Full, Rec, RecErr, Records};
 use busbar_plugin_abi::secure::{SecureVec, Tail};
-use std::io::Write as _;
 
 use crate::json::{self, array, Obj};
 use crate::ALIAS;

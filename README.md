@@ -91,7 +91,7 @@ See the doc comments at the top of [`hook-webrequest/src/lib.rs`](hook-webreques
 | Setting | Required | Default | Notes |
 |---|---|---|---|
 | `url` | yes | — | The `http://` or `https://` URL each hook op envelope is POSTed to. A `user:pass@` in it becomes the Basic `authorization` header and leaves the URL; the fragment is never sent. Where it may point is core's egress policy (see above). |
-| `timeout_ms` | no | — | The 1.x per-op timeout. `open` moves it to core's `limits.timeout_ms`, clamped to `[1, 5000]` (`MAX_TIMEOUT_MS` in `hook-webrequest/src/settings.rs`, logged under 7154 when clamped), and settles the bag without it; `null` is dropped and sets no limit. |
+| `timeout_ms` | no | — | The 1.x per-op timeout. `open` moves it to core's `limits.timeout_ms`, clamped to `[1, 5000]` (`MAX_TIMEOUT_MS` in `hook-webrequest/src/settings.rs`, logged under 7154 when clamped), and settles the bag without it; `null` is dropped and sets no limit. Absent, the plugin sets no limit and core's own applies; the settings schema states 1.5.5's `5000` as its default, so a config form that fills defaults writes a 5000 ms limit. |
 
 Any other key is ignored, as 1.5.5 ignored it (so a 1.5.5 document still opens), and logged by name as a warning in the plugin's own log at `open`.
 

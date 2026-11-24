@@ -1,5 +1,9 @@
 # Ordinary actual-product assertion migration
 
+> **Historical record.** This table was written for the forwarder before its MIN-3 port (`07eb507`). Several
+> owners it names (`forwarder.rs`, `target_custody.rs`, the `the_actual_*` / `actual_hook_*` tests,
+> `Target::drop`) are not in this tree any more; the tests that exist are listed in the README's Tests section.
+
 Historical framework source: core a35493a5e74cc935ff7dcc15c1af869290da91cb. All local framework macros, helper imports and kit dependency edges are removed. Actual linked and independently built dropped images are mandatory; BUSBAR_PLUGIN_CDYLIB names the fresh absolute image, with no stale scan or absent-image skip.
 
 | Old assertion | Ordinary owner |

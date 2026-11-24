@@ -11,11 +11,11 @@
 //! (scheme, loopback, private and metadata hosts, `insecure_transport`), applies `limits.timeout_ms` and scrubs
 //! what the plugin says. What stays here is the plugin's own meaning:
 //!
-//! * [`settings`], the settings document, its validation and its `migrate` module (the 1.x `timeout_ms`
+//! * `settings`, the settings document, its validation and its `migrate` module (the 1.x `timeout_ms`
 //!   becomes core's `limits.timeout_ms` when `open` converts the bag);
-//! * [`projection`], the 1.5.5 projection JSON rebuilt from the view's records, byte for byte;
-//! * [`reply`], the status rule, the caps, and what the target's JSON means as a verdict;
-//! * [`forwarder`], the `Hook` impl over them (`on_io`).
+//! * `projection`, the generic hook view's records as the op envelope JSON, in the 1.5.5 spelling and member order;
+//! * `reply`, the status rule, the caps, and what the target's JSON means as a verdict;
+//! * `forwarder`, the `Hook` impl over them (`on_io`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
