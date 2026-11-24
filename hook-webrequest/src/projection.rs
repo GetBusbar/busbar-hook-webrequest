@@ -276,6 +276,18 @@ fn bucket<'a>(rec: &Rec<'a>) -> Result<Bucket<'a>, RecErr> {
     Ok(b)
 }
 
+/// An impossible first byte rules out JSON without handing the entire content to the DOM parser.
+fn is_json_content(content: &[u8]) -> bool {
+    match content.first() {
+        Some(b'{' | b'[' | b'"' | b'-' | b't' | b'f' | b'n')
+        | Some(b'0'..=b'9')
+        | Some(b' ' | b'\t' | b'\r' | b'\n') => {
+            sonic_rs::from_slice::<sonic_rs::Value>(content).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// The op envelope for `op` over the view `bytes`: `{"candidates":[..],"context":{..},"request":{..},
 /// "stage"?:{..},"op":".."}`. A tap (`Op::Notify`) carries no candidates, no budget and no user.
 ///
@@ -285,9 +297,7 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
     let view = View::read(bytes, op == Op::Notify)?;
     // A content document that is JSON travels as JSON; any other content travels as base64 text. The hook
     // never reads it: it is the plane's document, of the plane's declared type.
-    let json_content = view
-        .content
-        .filter(|c| sonic_rs::from_slice::<sonic_rs::Value>(c).is_ok());
+    let json_content = view.content.filter(|content| is_json_content(content));
     // Verbatim JSON needs no expansion allowance. Keep the existing headroom for base64 and record metadata.
     let verbatim_len = json_content.map_or(0, <[u8]>::len);
     let room = view
