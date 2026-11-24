@@ -182,3 +182,34 @@ fn the_debug_form_of_a_converted_bag_shows_no_credential() {
     let loaded = load(br#"{"url":"https://user:hunter2@h.example/","timeout_ms":250}"#).unwrap();
     assert!(!format!("{:?}", loaded.converted).contains("hunter2"));
 }
+
+/// PLUGIN-URL-CREDENTIAL (pm/triage/PLUGIN-URL-CREDENTIAL.md) characterisation, GREEN at the pinned revision: the
+/// refusals `target` (settings.rs:196-299) gives today, word for word, through `load` (what `check` and `open`
+/// both call). This is the fail-closed reading export-webhook, export-otlp and secret-vault are asked to adopt;
+/// none of these words carries the credential, the host or the path.
+#[test]
+fn url_credential_refusals_are_pinned_word_for_word() {
+    const COLON: &str = "webrequest: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'";
+    const NOT_UTF8: &str = "webrequest: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened";
+    const AMBIGUOUS: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got 'https://***'); write an '@' meant for the path as %40";
+    // A url that does not parse (`canary:pa` reads as a host and a port) and holds an '@' is refused the same way.
+    const AMBIGUOUS_UNPARSED: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got 'https:***'); write an '@' meant for the path as %40";
+    for (url, words) in [
+        ("https://canary%3Auser:canarypw@canary.example/x", COLON),
+        ("https://canary%3auser:canarypw@canary.example/x", COLON),
+        ("https://canary%FFuser:canarypw@canary.example/x", NOT_UTF8),
+        ("https://canaryuser:canarypw%FF@canary.example/x", NOT_UTF8),
+        ("https://canary/en@canary.example/x", AMBIGUOUS),
+        ("https://canary:pa/ss@canary.example/x", AMBIGUOUS_UNPARSED),
+        ("https://canary.example/x?k=canary@b", AMBIGUOUS),
+    ] {
+        let why = refused(&format!(r#"{{"url":"{url}"}}"#));
+        assert_eq!(why, words, "{url}");
+        assert!(!why.contains("canary"), "{url}: {why}");
+    }
+    // A credential Basic can carry as written is accepted and becomes the header, byte for byte.
+    let t =
+        target("https://user:p%3Ass@h.example/").expect("a ':' in the password is the password's");
+    // base64("user:p:ss")
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dXNlcjpwOnNz"[..]));
+}
