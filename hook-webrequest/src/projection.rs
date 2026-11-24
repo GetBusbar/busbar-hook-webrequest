@@ -166,7 +166,7 @@ impl<'a> View<'a> {
                 htag::P_FIELD => once(&mut view.fields, text_pair(&rec)?, "projection field")?,
                 htag::CONTENT => view.content = Some(rec.body),
                 htag::CANDIDATE => {
-                    let candidate = candidate(&rec)?;
+                    let candidate = candidate(&rec, tap)?;
                     if !tap {
                         view.candidates.push(candidate);
                     }
@@ -212,7 +212,7 @@ impl<'a> View<'a> {
     }
 }
 
-fn candidate<'a>(rec: &Rec<'a>) -> Result<Candidate<'a>, Bad> {
+fn candidate<'a>(rec: &Rec<'a>, tap: bool) -> Result<Candidate<'a>, Bad> {
     let (head, parts) = rec.pod_tail::<CandidateRec>()?;
     let mut c = Candidate {
         rec: head,
@@ -229,12 +229,19 @@ fn candidate<'a>(rec: &Rec<'a>) -> Result<Candidate<'a>, Bad> {
             htag::C_MEMBER => c.member = part.text()?,
             htag::C_PROVIDER => c.provider = part.text()?,
             htag::C_TIER => c.tier = Some(part.text()?),
-            htag::C_TAG => c.tags.push(part.text()?),
+            htag::C_TAG => {
+                let tag = part.text()?;
+                if !tap {
+                    c.tags.push(tag);
+                }
+            }
             htag::C_TAG_PAIR => once(&mut c.labels, text_pair(&part)?, "candidate label")?,
             htag::C_COST_TERM => {
                 let (rec, class) = part.pod_tail::<CostTermRec>()?;
                 let class = core::str::from_utf8(class).map_err(|_| RecErr::Utf8)?;
-                c.costs.push(Cost { rec, class });
+                if !tap {
+                    c.costs.push(Cost { rec, class });
+                }
             }
             _ => {}
         }
@@ -273,12 +280,12 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
     // never reads it: it is the plane's document, of the plane's declared type.
     let json_content = view
         .content
-        .is_some_and(|c| sonic_rs::from_slice::<sonic_rs::Value>(c).is_ok());
-    // The content is no longer in the projection than in the view (base64 adds a third), and the other records
-    // are small: the view's size and some room hold the usual body in one allocation.
+        .filter(|c| sonic_rs::from_slice::<sonic_rs::Value>(c).is_ok());
+    // Verbatim JSON needs no expansion allowance. Keep the existing headroom for base64 and record metadata.
+    let verbatim_len = json_content.map_or(0, <[u8]>::len);
     let room = bytes
         .len()
-        .saturating_add(bytes.len() / 3)
+        .saturating_add((bytes.len() - verbatim_len) / 3)
         .saturating_add(1024);
     let mut out = SecureVec::with_capacity(room).map_err(|_| Full)?;
     let mut env = Obj::open(&mut out)?;
@@ -295,7 +302,9 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
         }
         ctx.close()
     })?;
-    env.with("request", |out| request_json(out, &view, json_content))?;
+    env.with("request", |out| {
+        request_json(out, &view, json_content.is_some())
+    })?;
     // The stage object exists exactly for a stage this image names (STAGE_CANDIDATE, STAGE_ROUTING,
     // STAGE_RESPONSE). The host never sends an image a stage its hook version lacks, so the absent arm is
     // unreachable by contract; it writes no `stage` member rather than a guessed word.

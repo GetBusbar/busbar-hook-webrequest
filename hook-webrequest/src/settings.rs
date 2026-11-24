@@ -96,8 +96,6 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
 
     let mut url: Option<&str> = None;
     let mut timeout = Timeout::Absent;
-    // Every member but `timeout_ms`: the canonical bag, written only if the timeout converts.
-    let mut kept: Vec<(&str, &sonic_rs::Value)> = Vec::new();
     let mut unknown: Vec<&str> = Vec::new();
     for (key, member) in object.iter() {
         match key {
@@ -106,7 +104,6 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 if url.replace(text).is_some() {
                     return Err(shape_refused());
                 }
-                kept.push((key, member));
             }
             "timeout_ms" => {
                 if !matches!(timeout, Timeout::Absent) {
@@ -118,10 +115,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                     Timeout::Ms(member.as_u64().ok_or_else(shape_refused)?)
                 };
             }
-            other => {
-                unknown.push(other);
-                kept.push((key, member));
-            }
+            other => unknown.push(other),
         }
     }
     let url = url.ok_or_else(|| format!("{ALIAS}: settings.url is required"))?;
@@ -142,7 +136,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let converted = match timeout {
         Timeout::Absent => None,
         Timeout::Null => Some(Converted {
-            config: bag(&kept)?,
+            config: bag(object)?,
             limits: None,
         }),
         Timeout::Ms(ms) => {
@@ -156,7 +150,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 });
             }
             Some(Converted {
-                config: bag(&kept)?,
+                config: bag(object)?,
                 limits: Some(format!("{{\"timeout_ms\":{clamped}}}")),
             })
         }
@@ -180,11 +174,11 @@ fn storage_refused() -> String {
 
 /// `{"k":v,..}` over the kept members, in guarded storage. A member's own text still passes through sonic-rs's
 /// String until the shared guarded sink lands.
-fn bag(kept: &[(&str, &sonic_rs::Value)]) -> Result<SecureVec, String> {
+fn bag(object: &sonic_rs::Object) -> Result<SecureVec, String> {
     let mut out = SecureVec::new();
     let mut bag = json::Obj::open(&mut out).map_err(|_| storage_refused())?;
-    for (key, member) in kept {
-        let member = sonic_rs::to_string(*member)
+    for (key, member) in object.iter().filter(|(key, _)| *key != "timeout_ms") {
+        let member = sonic_rs::to_string(member)
             .map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
         bag.with(key, |out| out.extend(member.as_bytes()).map_err(|_| Full))
             .map_err(|_| storage_refused())?;

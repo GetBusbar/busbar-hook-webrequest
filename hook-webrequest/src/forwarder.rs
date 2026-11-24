@@ -115,8 +115,10 @@ impl Hook for Webrequest {
             }
             return Ok(reply::abstain()?);
         }
-        let got = sent.map_err(forward_failed)?;
-        let value = reply::interpret(got.status, &got.body).map_err(reply_failed)?;
+        let value = {
+            let got = sent.map_err(forward_failed)?;
+            reply::interpret(got.status, &got.body).map_err(reply_failed)?
+        };
         let malformed = |why: &str| reply_failed(format!("{ALIAS}: {why}").into());
         Ok(if op == Op::Decide {
             reply::decision_answer(&reply::lower_decision(&value).map_err(malformed)?)?
