@@ -226,7 +226,7 @@ fn error_status(code: u16) -> String {
 
 /// The failure for a body past [`MAX_REPLY_BYTES`].
 pub(crate) fn cap_exceeded() -> String {
-    format!("{ALIAS}: response exceeded 65536 byte cap")
+    format!("{ALIAS}: response exceeded {MAX_REPLY_BYTES} byte cap")
 }
 
 /// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).

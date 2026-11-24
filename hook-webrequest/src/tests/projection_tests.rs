@@ -285,7 +285,6 @@ fn json_string_propagates_partial_write_errors() {
 }
 
 /// Every escape, byte for byte: each control character, the quote, the backslash, and everything else as it is.
-/// Parts are one string, whatever they start and end with.
 #[test]
 fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
     let all: String =
@@ -310,15 +309,4 @@ fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
     assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
     // The reader this plugin uses writes a string the same way.
     assert_eq!(expected, sonic_rs::to_string(&all).unwrap());
-
-    for parts in [
-        &["", "\n", "", "a\"", "\\b", "\u{1}"][..],
-        &["plain", " and ", "plain"],
-        &[],
-    ] {
-        let (mut joined, mut whole) = (Vec::new(), Vec::new());
-        crate::json::string_parts(&mut joined, parts.iter().copied()).unwrap();
-        crate::json::string(&mut whole, &parts.concat()).unwrap();
-        assert_eq!(joined, whole, "{parts:?}");
-    }
 }

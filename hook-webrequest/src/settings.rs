@@ -122,7 +122,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let target = target(url)?;
 
     let mut warnings = Vec::new();
-    unknown.sort();
+    unknown.sort_unstable();
     unknown.dedup();
     for key in unknown {
         warnings.push(Warning {
@@ -261,9 +261,12 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
         .and_then(|_| std::str::from_utf8(&pair[user_len + 1..]))
         .map_err(|_| format!("{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"))?;
     let encoded_len = base64::encoded_len(pair.len(), true).ok_or_else(storage_refused)?;
-    let header_len = encoded_len.checked_add(6).ok_or_else(storage_refused)?;
+    const BASIC_PREFIX: &[u8] = b"Basic ";
+    let header_len = encoded_len
+        .checked_add(BASIC_PREFIX.len())
+        .ok_or_else(storage_refused)?;
     let mut header = SecureVec::with_capacity(header_len).map_err(|_| storage_refused())?;
-    header.extend(b"Basic ").map_err(|_| storage_refused())?;
+    header.extend(BASIC_PREFIX).map_err(|_| storage_refused())?;
     // The base64 encoder borrows initialized guarded bytes and never produces an owned String.
     header
         .read_into(encoded_len, busbar_plugin_abi::secure::Tail::Wipe, |tail| {
@@ -295,19 +298,22 @@ fn ambiguous(raw: &str, parsed: Option<&url::Url>) -> Option<String> {
 
 /// The scheme `raw` starts with when it is `http` or `https`, as `scheme://***` (parsed) or `scheme:***`;
 /// `***` otherwise (a schemeless `admin:secret@host` parses with scheme `admin`, which is credential).
-fn scheme_echo(raw: &str, parsed: bool) -> String {
+fn scheme_echo(raw: &str, parsed: bool) -> &'static str {
     let scheme = raw.split_once(':').map_or("", |(scheme, _)| scheme);
-    let scheme = if scheme.eq_ignore_ascii_case("http") {
-        "http"
+    if scheme.eq_ignore_ascii_case("http") {
+        if parsed {
+            "http://***"
+        } else {
+            "http:***"
+        }
     } else if scheme.eq_ignore_ascii_case("https") {
-        "https"
+        if parsed {
+            "https://***"
+        } else {
+            "https:***"
+        }
     } else {
-        return "***".to_owned();
-    };
-    if parsed {
-        format!("{scheme}://***")
-    } else {
-        format!("{scheme}:***")
+        "***"
     }
 }
 

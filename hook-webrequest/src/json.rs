@@ -11,50 +11,39 @@ use busbar_plugin_abi::secure::SecureVec;
 
 /// `text` as a JSON string, escaped as serde_json escapes it.
 pub(crate) fn string(out: &mut impl std::io::Write, text: &str) -> Result<(), Full> {
-    string_parts(out, std::iter::once(text))
-}
-
-/// Concatenate borrowed text parts inside one JSON string, without an owned plaintext staging buffer. The bytes
-/// between two escapes are written in one write.
-pub(crate) fn string_parts<'a>(
-    out: &mut impl std::io::Write,
-    parts: impl IntoIterator<Item = &'a str>,
-) -> Result<(), Full> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.write_all(b"\"").map_err(|_| Full)?;
-    for text in parts {
-        let bytes = text.as_bytes();
-        // Where the bytes not yet written start.
-        let mut plain = 0;
-        for (at, &b) in bytes.iter().enumerate() {
-            let hex;
-            let escaped: &[u8] = match b {
-                b'"' => b"\\\"",
-                b'\\' => b"\\\\",
-                0x08 => b"\\b",
-                0x0c => b"\\f",
-                b'\n' => b"\\n",
-                b'\r' => b"\\r",
-                b'\t' => b"\\t",
-                0..=0x1f => {
-                    hex = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[usize::from(b >> 4)],
-                        HEX[usize::from(b & 0xf)],
-                    ];
-                    &hex
-                }
-                _ => continue,
-            };
-            out.write_all(&bytes[plain..at]).map_err(|_| Full)?;
-            out.write_all(escaped).map_err(|_| Full)?;
-            plain = at + 1;
-        }
-        out.write_all(&bytes[plain..]).map_err(|_| Full)?;
+    let bytes = text.as_bytes();
+    // Where the bytes not yet written start.
+    let mut plain = 0;
+    for (at, &b) in bytes.iter().enumerate() {
+        let hex;
+        let escaped: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0..=0x1f => {
+                hex = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0xf)],
+                ];
+                &hex
+            }
+            _ => continue,
+        };
+        out.write_all(&bytes[plain..at]).map_err(|_| Full)?;
+        out.write_all(escaped).map_err(|_| Full)?;
+        plain = at + 1;
     }
+    out.write_all(&bytes[plain..]).map_err(|_| Full)?;
     out.write_all(b"\"").map_err(|_| Full)
 }
 

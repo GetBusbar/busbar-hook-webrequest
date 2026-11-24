@@ -43,7 +43,7 @@ impl Op {
     }
 
     /// The word the envelope's `op` member carries.
-    pub(crate) const fn word(self) -> &'static str {
+    const fn word(self) -> &'static str {
         match self {
             Op::Decide => "decide",
             Op::Transform => "transform",
@@ -81,8 +81,10 @@ struct Bucket<'a> {
 /// The view's records, read once. Text is borrowed from the view for the call. A tap (`Op::Notify`) keeps no
 /// candidates, no budget and no user.
 #[derive(Default)]
-pub(crate) struct View<'a> {
+struct View<'a> {
     tap: bool,
+    /// Input length for estimating output capacity, excluding record bodies omitted from the projection.
+    projected_input_len: usize,
     group: Option<&'a str>,
     content_type: Option<&'a str>,
     /// The plane's projection fields, keys in byte order (a key stated twice is refused).
@@ -152,6 +154,7 @@ impl<'a> View<'a> {
     fn read(bytes: &'a [u8], tap: bool) -> Result<Self, Bad> {
         let mut view = View {
             tap,
+            projected_input_len: bytes.len(),
             ..View::default()
         };
         for rec in Records::new(bytes) {
@@ -167,17 +170,21 @@ impl<'a> View<'a> {
                 htag::CONTENT => view.content = Some(rec.body),
                 htag::CANDIDATE => {
                     let candidate = candidate(&rec, tap)?;
-                    if !tap {
+                    if tap {
+                        view.projected_input_len -= rec.body.len();
+                    } else {
                         view.candidates.push(candidate);
                     }
                 }
                 htag::BUDGET => {
                     let bucket = bucket(&rec)?;
-                    if !tap {
+                    if tap {
+                        view.projected_input_len -= rec.body.len();
+                    } else {
                         view.buckets.push(bucket);
                     }
                 }
-                _ => {}
+                _ => view.projected_input_len -= rec.body.len(),
             }
         }
         Ok(view)
@@ -283,9 +290,9 @@ pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
         .filter(|c| sonic_rs::from_slice::<sonic_rs::Value>(c).is_ok());
     // Verbatim JSON needs no expansion allowance. Keep the existing headroom for base64 and record metadata.
     let verbatim_len = json_content.map_or(0, <[u8]>::len);
-    let room = bytes
-        .len()
-        .saturating_add((bytes.len() - verbatim_len) / 3)
+    let room = view
+        .projected_input_len
+        .saturating_add((view.projected_input_len - verbatim_len) / 3)
         .saturating_add(1024);
     let mut out = SecureVec::with_capacity(room).map_err(|_| Full)?;
     let mut env = Obj::open(&mut out)?;
