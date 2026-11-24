@@ -224,6 +224,9 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
             "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
         ));
     }
+    if dropped_userinfo_control(raw) {
+        return Err(control_refused());
+    }
     let authorization = basic_authorization(&url)?;
     // The FETCH carries the credential as a header, never in the URL, and the fragment never goes on the wire.
     let _ = url.set_username("");
@@ -233,6 +236,17 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
         url: SecureVec::from(url.as_str().as_bytes()),
         authorization,
     })
+}
+
+fn control_refused() -> String {
+    format!("{ALIAS}: settings.url userinfo holds a control character, which Basic authorization cannot carry (RFC 7617)")
+}
+
+/// Whether the authority as written holds a userinfo with a raw tab, CR or LF, which the URL parser silently drops.
+fn dropped_userinfo_control(raw: &str) -> bool {
+    let rest = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    authority.contains('@') && authority.contains(['\t', '\r', '\n'])
 }
 
 /// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo; a header for a non-empty username or a
@@ -260,6 +274,11 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
     std::str::from_utf8(&pair[..user_len])
         .and_then(|_| std::str::from_utf8(&pair[user_len + 1..]))
         .map_err(|_| format!("{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"))?;
+    if pair[..user_len].iter().any(u8::is_ascii_control)
+        || pair[user_len + 1..].iter().any(u8::is_ascii_control)
+    {
+        return Err(control_refused());
+    }
     let encoded_len = base64::encoded_len(pair.len(), true).ok_or_else(storage_refused)?;
     const BASIC_PREFIX: &[u8] = b"Basic ";
     let header_len = encoded_len
