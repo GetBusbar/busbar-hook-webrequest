@@ -11,7 +11,7 @@
       "type": "string",
       "minLength": 1,
       "pattern": "\\S",
-      "description": "HTTP(S) URL to POST hook envelopes to. Ambiguous URLs and credentials that cannot be sent as Basic authorization (an encoded colon in the user, non-UTF-8 or control characters after decoding) are refused by the plugin; where it may point (loopback, private, link-local and metadata hosts, plaintext) is judged by core's egress policy. References are resolved by the host before lifecycle validation."
+      "description": "HTTP(S) URL to POST hook envelopes to (the port is the one the URL states, else the scheme default 80 or 443). Ambiguous URLs and credentials that cannot be sent as Basic authorization (an encoded colon in the user, non-UTF-8 or control characters after decoding) are refused by the plugin; where it may point (loopback, private, link-local and metadata hosts, plaintext) is judged by core's egress policy. References are resolved by the host before lifecycle validation."
     },
     "timeout_ms": {
       "type": [

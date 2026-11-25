@@ -75,6 +75,7 @@ impl Open for Webrequest {
             .facts(hook::FB_WANTS_PROMPT)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
+            .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")
             .errors(ERRORS)
             .item(hook::tag::D_POINTS, &points());
     }
