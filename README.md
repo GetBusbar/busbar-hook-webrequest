@@ -173,7 +173,7 @@ pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
   member group the request walks), `fields` (the plane's declared projection fields, text values,
   keys in byte order), `content_type` and the plane's content document as `content` (when it is
   JSON) or `content_base64` (otherwise), and `user`. Each candidate carries `member`, `provider`
-  (the providers-library entry), `tags`, `labels` (the member's key/value tags), `cost` (one
+  (the providers-library entry), `tags`, `labels` (the member's key/value attributes, e.g. each capacity it states as `capacity.<name>`), `cost` (one
   `{class, expected_units, price_per_unit}` per cost term, `null` for an unpriced term) and the live
   signals; `stage.member` names the attempt's member. The 1.5.5 members `model`, `pool`,
   `ingress_protocol`, `has_tools`, `message_count`, `total_chars`, `max_tokens`, `stream`,

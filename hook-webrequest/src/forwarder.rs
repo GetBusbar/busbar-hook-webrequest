@@ -72,7 +72,7 @@ impl Open for Webrequest {
         // `url` may be written as a secret reference: core resolves it to the plain string before `check` and
         // `open` (a 1.5.5 config's `url: {env: VAR}` keeps booting).
         d.methods(hook::M_ON_IO)
-            .facts(hook::FB_WANTS_PROMPT)
+            .facts(hook::FB_WANTS_CONTENT)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
             .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")

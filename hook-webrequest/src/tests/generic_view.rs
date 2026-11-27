@@ -21,8 +21,6 @@ fn candidate(v: &mut Reply, index: u32, member: &str, tail: impl FnOnce(&mut Rep
     let rec = CandidateRec {
         index,
         flags: hook::C_HAS_LATENCY,
-        context_max: 0,
-        cost_per_mtok_micros: 0,
         latency_ms: 12,
         budget_remaining_micros: 0,
         error_rate_ppm: 0,

@@ -20,8 +20,6 @@ fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
     let rec = CandidateRec {
         index: 0,
         flags: 0,
-        context_max: 0,
-        cost_per_mtok_micros: 0,
         latency_ms: 0,
         budget_remaining_micros: 0,
         error_rate_ppm: 0,
@@ -83,8 +81,6 @@ fn full_view() -> Reply {
         let rec = CandidateRec {
             index: 1,
             flags: hook::C_HAS_LATENCY | hook::C_HAS_BUDGET | hook::C_HAS_RATE_HEADROOM,
-            context_max: 0,
-            cost_per_mtok_micros: 0,
             latency_ms: 420,
             budget_remaining_micros: -5,
             error_rate_ppm: 0,
