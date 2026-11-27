@@ -178,7 +178,11 @@ pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
   signals; `stage.member` names the attempt's member. The 1.5.5 members `model`, `pool`,
   `ingress_protocol`, `has_tools`, `message_count`, `total_chars`, `max_tokens`, `stream`,
   `messages`, `system`, `context_max` and `cost_per_mtok` are no longer invented by the hook: the
-  plane states what it projects. A view stating one field or label key twice fails the hook.
+  plane states what it projects. Core names only the kind-level fields (`ingress_protocol`,
+  `total_chars`, `stream`, and behind the grants `end_user` and `request_text_complete`); a count
+  of the plane's own parts is a field only that plane states. The models plane states
+  `message_count`, `system_chars`, `tool_count` and `max_tokens`; the tools, agents and decisions
+  planes state no turn count or system chars. A view stating one field or label key twice fails the hook.
 - **A rewrite is the plane's document, opaque.** `rewrite` is the replacement content document (any
   JSON object or array, passed on as the same JSON document; a 1.5.5 `{"messages": [..]}` document included) or
   `rewrite_base64` its bytes; the plane that declared the content type judges it. An empty
