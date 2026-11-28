@@ -60,6 +60,7 @@ dependencies = [
  "busbar-plugin-sdk",
  "http",
  "ryu",
+ "serde",
  "url",
 ]
 

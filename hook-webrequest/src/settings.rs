@@ -11,11 +11,11 @@
 
 use base64::Engine as _;
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::json::{
-    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
-};
+use busbar_plugin_sdk::json::{self as sdk_json, JsonValueTrait as _, Value};
 use busbar_plugin_sdk::records::Full;
-use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::secure::{SecureString, SecureVec};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use std::cell::Cell;
 use url::Position;
 
 use crate::json;
@@ -75,6 +75,209 @@ enum Timeout {
     Ms(u64),
 }
 
+/// One settings member: the url (held in guarded text) or any other value.
+enum Member {
+    Url(SecureString),
+    Other(Value),
+}
+
+/// One settings document, read in a single pass: the members in key order.
+pub(crate) struct Doc {
+    members: Vec<(String, Member)>,
+}
+
+impl Doc {
+    /// The url text, when the `url` member is a string.
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> Option<&SecureString> {
+        self.members.iter().find_map(|(key, member)| match member {
+            Member::Url(url) if key == "url" => Some(url),
+            _ => None,
+        })
+    }
+}
+
+/// What the pass noticed besides the members.
+#[derive(Default)]
+struct Notes {
+    /// A key was stated twice, at any depth.
+    repeated: Cell<bool>,
+}
+
+/// Read `bytes` once into a [`Doc`]: nesting is bounded first, then one deserializer pass builds the members. The url
+/// string is adopted into guarded text as it is decoded, so no unwiped copy of it is made and nothing is reparsed.
+pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
+    let invalid = |e: sdk_json::Error| format!("{ALIAS}: invalid plugin config: {}", e.message());
+    if sdk_json::exceeds_max_depth(bytes, sdk_json::MAX_JSON_DEPTH) {
+        return Err(format!(
+            "{ALIAS}: invalid plugin config: JSON nesting exceeds {}",
+            sdk_json::MAX_JSON_DEPTH
+        ));
+    }
+    let notes = Notes::default();
+    let mut de = sdk_json::Deserializer::from_slice(bytes);
+    let members = (&mut de)
+        .deserialize_map(DocVisitor(&notes))
+        .map_err(|e| invalid(e.into()))?;
+    de.end().map_err(|e| invalid(e.into()))?;
+    // A key stated twice is refused: the tree keeps one member per key.
+    if notes.repeated.get() {
+        return Err(shape_refused());
+    }
+    Ok(Doc { members })
+}
+
+struct DocVisitor<'a>(&'a Notes);
+
+impl<'de> Visitor<'de> for DocVisitor<'_> {
+    type Value = Vec<(String, Member)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut members = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let member = if key == "url" {
+                map.next_value_seed(UrlSeed(self.0))?
+            } else {
+                Member::Other(map.next_value_seed(Node(self.0))?)
+            };
+            members.push((key, member));
+        }
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        if members.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            self.0.repeated.set(true);
+        }
+        Ok(members)
+    }
+}
+
+/// The `url` member: a string is adopted into guarded text, any other value is kept as the tree reads it.
+struct UrlSeed<'a>(&'a Notes);
+
+impl<'de> DeserializeSeed<'de> for UrlSeed<'_> {
+    type Value = Member;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Member, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UrlSeed<'_> {
+    type Value = Member;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Member, E> {
+        Ok(Member::Url(SecureString::from(text)))
+    }
+
+    /// A decoded (escaped) string arrives owned: its block is adopted, not copied, and wiped when it drops.
+    fn visit_string<E: de::Error>(self, text: String) -> Result<Member, E> {
+        Ok(Member::Url(SecureString::from(text)))
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Member, E> {
+        Node(self.0).visit_bool(v).map(Member::Other)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Member, E> {
+        Node(self.0).visit_i64(v).map(Member::Other)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Member, E> {
+        Node(self.0).visit_u64(v).map(Member::Other)
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Member, E> {
+        Node(self.0).visit_f64(v).map(Member::Other)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Member, E> {
+        Node(self.0).visit_unit().map(Member::Other)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Member, A::Error> {
+        Node(self.0).visit_seq(seq).map(Member::Other)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Member, A::Error> {
+        Node(self.0).visit_map(map).map(Member::Other)
+    }
+}
+
+/// Any other value, read as a typed field reads it (each number a `u64`, else an `i64`, else a finite `f64`), noting
+/// a repeated key in any object.
+struct Node<'a>(&'a Notes);
+
+impl<'de> DeserializeSeed<'de> for Node<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Node<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        Value::try_from(v).map_err(|_| E::custom("JSON number out of range"))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::new())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::new())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = sdk_json::Array::new();
+        while let Some(item) = seq.next_element_seed(Node(self.0))? {
+            items.push(item);
+        }
+        Ok(items.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut members = sdk_json::Map::new();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                self.0.repeated.set(true);
+            }
+            members.insert(&key, map.next_value_seed(Node(self.0))?);
+        }
+        Ok(members.into())
+    }
+}
+
 /// Validate `bytes` (any shape this plugin accepts) and convert an older one.
 ///
 /// # Errors
@@ -90,42 +293,26 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
             "{ALIAS}: invalid plugin config: settings must be a JSON object"
         ));
     }
-    let value: Value = sdk_json::parse_typed(bytes)
-        .map_err(|e| format!("{ALIAS}: invalid plugin config: {}", e.message()))?;
-    // A key stated twice is refused, as before: the tree above keeps the last of a repeated key.
-    if !sdk_json::is_document(bytes) {
-        return Err(shape_refused());
-    }
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("{ALIAS}: invalid plugin config: settings must be a JSON object"))?;
-
-    let mut url: Option<&str> = None;
+    let doc = read(bytes)?;
+    let mut url: Option<&SecureString> = None;
     let mut timeout = Timeout::Absent;
     let mut unknown: Vec<&str> = Vec::new();
-    for (key, member) in object.iter() {
-        match key {
-            "url" => {
-                let text = member.as_str().ok_or_else(shape_refused)?;
-                if url.replace(text).is_some() {
-                    return Err(shape_refused());
-                }
-            }
-            "timeout_ms" => {
-                if !matches!(timeout, Timeout::Absent) {
-                    return Err(shape_refused());
-                }
-                timeout = if member.is_null() {
+    for (key, member) in &doc.members {
+        match (key.as_str(), member) {
+            ("url", Member::Url(text)) => url = Some(text),
+            ("url", Member::Other(_)) => return Err(shape_refused()),
+            ("timeout_ms", Member::Other(value)) => {
+                timeout = if value.is_null() {
                     Timeout::Null
                 } else {
-                    Timeout::Ms(member.as_u64().ok_or_else(shape_refused)?)
+                    Timeout::Ms(value.as_u64().ok_or_else(shape_refused)?)
                 };
             }
-            other => unknown.push(other),
+            (other, _) => unknown.push(other),
         }
     }
     let url = url.ok_or_else(|| format!("{ALIAS}: settings.url is required"))?;
-    let target = target(url)?;
+    let target = target(url.as_str())?;
 
     let mut warnings = Vec::new();
     unknown.sort_unstable();
@@ -142,7 +329,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let converted = match timeout {
         Timeout::Absent => None,
         Timeout::Null => Some(Converted {
-            config: bag(object)?,
+            config: bag(&doc)?,
             limits: None,
         }),
         Timeout::Ms(ms) => {
@@ -156,7 +343,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 });
             }
             Some(Converted {
-                config: bag(object)?,
+                config: bag(&doc)?,
                 limits: Some(format!("{{\"timeout_ms\":{clamped}}}")),
             })
         }
@@ -178,16 +365,21 @@ fn storage_refused() -> String {
     format!("{ALIAS}: settings storage could not be allocated")
 }
 
-/// `{"k":v,..}` over the kept members, in guarded storage. A member's own text still passes through the sdk json writer's
-/// String until the shared guarded sink lands.
-fn bag(object: &sdk_json::Map) -> Result<SecureVec, String> {
+/// `{"k":v,..}` over the kept members, in guarded storage. The url is written straight from its guarded text; another
+/// member's own text still passes through the sdk json writer's String until the shared guarded sink lands.
+fn bag(doc: &Doc) -> Result<SecureVec, String> {
     let mut out = SecureVec::new();
     let mut bag = json::Obj::open(&mut out).map_err(|_| storage_refused())?;
-    for (key, member) in object.iter().filter(|(key, _)| *key != "timeout_ms") {
-        let member = sdk_json::to_string(member)
-            .map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
-        bag.with(key, |out| out.extend(member.as_bytes()).map_err(|_| Full))
-            .map_err(|_| storage_refused())?;
+    for (key, member) in doc.members.iter().filter(|(key, _)| key != "timeout_ms") {
+        match member {
+            Member::Url(url) => bag.str(key, url.as_str()),
+            Member::Other(value) => {
+                let text = sdk_json::to_string(value)
+                    .map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
+                bag.with(key, |out| out.extend(text.as_bytes()).map_err(|_| Full))
+            }
+        }
+        .map_err(|_| storage_refused())?;
     }
     bag.close().map_err(|_| storage_refused())?;
     Ok(out)

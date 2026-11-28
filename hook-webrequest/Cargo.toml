@@ -22,6 +22,8 @@ busbar-plugin-sdk = { workspace = true, features = ["json", "codec", "http1"] }
 url = { workspace = true }
 # The base64 of RFC 7617 Basic credentials, encoded straight into guarded storage (the sdk codec returns a String).
 base64 = { workspace = true }
+# The sdk json reader's visitor traits: the settings bag is read in one pass into guarded text.
+serde = { workspace = true }
 # JSON float text, as the 1.5.5 projection wrote it (serde_json's own float writer).
 ryu = { workspace = true }
 
