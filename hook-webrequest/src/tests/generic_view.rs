@@ -160,7 +160,7 @@ fn generic_view_stage_names_the_member() {
 /// A rewrite is the plane's document, opaque: any JSON object or array, or base64 bytes; no `messages` needed.
 #[test]
 fn generic_view_rewrite_is_an_opaque_document() {
-    let json = |s: &str| sonic_rs::from_str::<sonic_rs::Value>(s).unwrap();
+    let json = |s: &str| busbar_plugin_sdk::json::parse_typed(s.as_bytes()).unwrap();
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":{"items":[3]}}"#)),
         Ok(Rewrite::Replace(br#"{"items":[3]}"#.to_vec()))
@@ -191,7 +191,7 @@ fn generic_view_content_that_only_looks_like_json_travels_as_base64() {
         );
         assert!(!body.contains(r#""content":"#), "{body}");
         assert!(
-            sonic_rs::from_str::<sonic_rs::Value>(&body).is_ok(),
+            busbar_plugin_sdk::json::parse_typed(body.as_bytes()).is_ok(),
             "{body}"
         );
     }

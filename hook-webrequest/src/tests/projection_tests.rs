@@ -326,5 +326,5 @@ fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
     expected.push('"');
     assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
     // The reader this plugin uses writes a string the same way.
-    assert_eq!(expected, sonic_rs::to_string(&all).unwrap());
+    assert_eq!(expected, busbar_plugin_sdk::json::to_string(&all).unwrap());
 }

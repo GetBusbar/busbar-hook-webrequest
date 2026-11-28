@@ -3,6 +3,7 @@ kind = "hook"
 
 [describe]
 name = "busbar-hook-webrequest"
+schema = true
 
 # Former tests/conformance.rs. The url is https: core no longer exempts loopback plaintext (BUSBAR-3160) and the
 # settings state no `insecure_transport`. The target answers every post (32 are scripted) with an abstain.
@@ -160,3 +161,17 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+
+[[open]]
+name = "an https url opens"
+settings = { url = "https://hooks.example/hook" }
+expect = "ok"
+
+
+[[open]]
+name = "a bag without a usable url is refused"
+settings = { timeout_ms = 250 }
+expect = "config"
+code = "R_CONFIG"
+text = "settings.url is required"
+

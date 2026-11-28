@@ -22,11 +22,12 @@ what the target's JSON means). The settings document is the plugin's own
 (`describe`, `check`, `open`); it is never POSTed.
 
 It implements the hook kind's `Hook` trait (`on_io`, via
-[`busbar-plugin-abi`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-abi)'s
+[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/-/tree/dev/crates/busbar-plugin-sdk)'s
 `plugin!`) and has both doors: built as a `cdylib` with the `dropped-in` feature it is a signed tarball
 busbar `dlopen`s in-process (never spawned as a separate process), and as
 an `rlib` a busbar build can link it — the same boundary
-either way. `testing/conformance/cases.toml` states the hook and migrate conformance cases, which CI runs with `busbar-plugin-conformance` against the built image.
+either way. `testing/conformance/cases.toml` runs the hook and migration conformance suites over the built image
+through the real loader, whose admission checks the kind ABI, layout and declared needs.
 
 
 - **Migration** off the retired socket/webhook hook transport: point
@@ -101,15 +102,16 @@ pins the version CI uses).
 
 ```sh
 cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in      # cdylib: target/release/libbusbar_hook_webrequest_plugin.{so,dylib}
-cargo test                 # unit tests (conformance runs in CI from testing/conformance/cases.toml)
+cargo test                 # unit tests (conformance is CI's job over the built image)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
 ### Dependencies
 
-The one busbar crate this plugin names is `busbar-plugin-sdk`, a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
-pinned to a core revision in the workspace `Cargo.toml`. CI checks that
+The one busbar crate this plugin names is `busbar-plugin-sdk` (features `json`, `codec`, `http1`), with no
+busbar dev-dependency: a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
+pinned to a revision in the workspace `Cargo.toml`. CI checks that
 every manifest rev and the lockfile agree with that pin.
 
 ### Pack and sign
@@ -149,7 +151,13 @@ for the `hooks:` wiring (`kind: hook`, `settings: { url: ... }`).
 settings document, the credential rules and the 1.x `timeout_ms` conversion, `projection_tests.rs`
 and `generic_view.rs` the op envelope built from the hook view, `reply_tests.rs` the status rule,
 the caps and the reply's meaning as a verdict, and `forwarder_tests.rs` the FETCH headers and how a
-failed FETCH fails the hook). `settings_tests.rs` also holds the URL-credential refusals and the `docs/diagnostics.json` check against the declared error numbers. The hook suite, migration and credential-refusal cases are data in `testing/conformance/cases.toml`.
+failed FETCH fails the hook, and `docs/diagnostics.json` against the declared error numbers) and, in CI,
+`testing/conformance/cases.toml`, which `busbar-plugin-conformance` runs against the built release image:
+
+- the hook suite, with and without a credential in the url, against a scripted FETCH target;
+- the migration cases (a 1.x `timeout_ms` becomes `limits.timeout_ms`, a current bag settles nothing);
+- the settings refusals, every credential refusal of PLUGIN-URL-CREDENTIAL included: each stops `check`
+  and `open` with R_CONFIG.
 
 ## Differences from 1.5.5
 

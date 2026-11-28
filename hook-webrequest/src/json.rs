@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The JSON this plugin WRITES: the 1.5.5 byte spelling and member order, written directly into guarded
-//! storage. Reading remains sonic-rs. Every write failure reaches the caller as `Full`.
+//! storage. Reading is the sdk `json` module. Every write failure reaches the caller as `Full`.
 
 use std::io::Write as _;
 

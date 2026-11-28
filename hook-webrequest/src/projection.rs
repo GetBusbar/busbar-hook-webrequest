@@ -286,9 +286,7 @@ fn is_json_content(content: &[u8]) -> bool {
     match content.first() {
         Some(b'{' | b'[' | b'"' | b'-' | b't' | b'f' | b'n')
         | Some(b'0'..=b'9')
-        | Some(b' ' | b'\t' | b'\r' | b'\n') => {
-            sonic_rs::from_slice::<sonic_rs::Value>(content).is_ok()
-        }
+        | Some(b' ' | b'\t' | b'\r' | b'\n') => busbar_plugin_sdk::json::is_document(content),
         _ => false,
     }
 }

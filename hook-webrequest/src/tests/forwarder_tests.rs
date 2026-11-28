@@ -60,3 +60,29 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
         "webrequest: request failed: error sending request"
     );
 }
+
+/// C-ERRORS: `docs/diagnostics.json` states exactly the declared error numbers, each under this plugin's stamp name.
+#[test]
+fn diagnostics_json_matches_the_declared_error_numbers() {
+    use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _};
+    let file = json::parse_typed(include_bytes!("../../../docs/diagnostics.json"))
+        .expect("the file is JSON");
+    let entries = file.as_array().expect("the file is an array");
+    let mut numbers = Vec::new();
+    for entry in entries.iter() {
+        let number = entry
+            .get("number")
+            .and_then(|n| n.as_u64())
+            .expect("a number");
+        assert_eq!(
+            entry.get("plugin").and_then(|p| p.as_str()),
+            Some(env!("CARGO_PKG_NAME"))
+        );
+        assert_eq!(
+            entry.get("code").and_then(|c| c.as_str()),
+            Some(format!("BUSBAR-{}-{number}", env!("CARGO_PKG_NAME")).as_str())
+        );
+        numbers.push(u16::try_from(number).expect("a u16"));
+    }
+    assert_eq!(numbers, crate::ERRORS);
+}

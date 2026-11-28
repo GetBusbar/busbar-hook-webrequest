@@ -6,13 +6,15 @@
 use busbar_plugin_sdk::hook::{self, tag as htag, Verdict};
 use busbar_plugin_sdk::records::Records;
 
+use busbar_plugin_sdk::json::{self as sdk_json, Value};
+
 use crate::reply::*;
 
-fn json(text: &str) -> sonic_rs::Value {
-    sonic_rs::from_str(text).unwrap()
+fn json(text: &str) -> Value {
+    sdk_json::parse_typed(text.as_bytes()).unwrap()
 }
 
-fn ok(body: &[u8]) -> Result<sonic_rs::Value, Failure> {
+fn ok(body: &[u8]) -> Result<Value, Failure> {
     interpret(200, body)
 }
 
@@ -167,10 +169,7 @@ fn rewrites_lower_to_an_opaque_document() {
     else {
         panic!("a document rewrite is a replacement");
     };
-    assert_eq!(
-        sonic_rs::from_slice::<sonic_rs::Value>(&bytes).unwrap(),
-        json(doc)
-    );
+    assert_eq!(sdk_json::parse_typed(&bytes).unwrap(), json(doc));
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":[1]}"#)),
         Ok(Rewrite::Replace(b"[1]".to_vec()))

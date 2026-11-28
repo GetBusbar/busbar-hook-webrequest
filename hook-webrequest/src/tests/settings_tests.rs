@@ -5,7 +5,7 @@
 //! conversion (IF §7.2, WBS rule 14: the timeout is core's `limits.timeout_ms` now).
 
 use crate::settings::{load, target, MAX_TIMEOUT_MS};
-use crate::{ERRORS, TIMEOUT_CLAMPED};
+use crate::TIMEOUT_CLAMPED;
 
 fn refused(text: &str) -> String {
     load(text.as_bytes())
@@ -23,7 +23,7 @@ fn a_current_bag_settles_nothing() {
     assert!(loaded.target.authorization.is_none());
 }
 
-/// A 1.x `timeout_ms` becomes `limits.timeout_ms`, and the canonical bag is the rest, in the operator's order.
+/// A 1.x `timeout_ms` becomes `limits.timeout_ms`, and the canonical bag is the rest, in key order.
 #[test]
 fn a_timeout_ms_becomes_a_core_limit_and_leaves_the_bag() {
     let loaded = load(br#"{"timeout_ms":250,"url":"http://127.0.0.1:9/x"}"#).unwrap();
@@ -246,11 +246,34 @@ fn a_raw_control_in_the_userinfo_is_refused_however_the_slashes_are_written() {
     assert!(target("https:///h.example/a\tb").is_ok());
 }
 
-/// PLUGIN-URL-CREDENTIAL (former `hook-webrequest-plugin/tests/url_credential.rs`): every credential refusal
-/// stops `load` (which `check` and `open` both run), starts with `webrequest: settings.url ` and carries nothing
-/// of the credential. A refused `load` returns no target, so nothing can be fetched.
+/// The canonical bag lists the kept members in key order, whatever order the operator wrote them in.
 #[test]
-fn url_credential_refusals_carry_nothing_of_the_credential() {
+fn the_canonical_bag_lists_its_members_in_key_order() {
+    let loaded =
+        load(br#"{"zeta":1,"url":"https://h.example/","timeout_ms":5,"alpha":[2]}"#).unwrap();
+    let converted = loaded.converted.expect("an older bag is converted");
+    assert_eq!(
+        converted.config.as_slice(),
+        br#"{"alpha":[2],"url":"https://h.example/","zeta":1}"#
+    );
+}
+
+/// A key stated twice is refused, in any member.
+#[test]
+fn a_repeated_key_is_refused() {
+    for bag in [
+        r#"{"url":"https://h.example/","url":"https://h2.example/"}"#,
+        r#"{"url":"https://h.example/","timeout_ms":1,"timeout_ms":2}"#,
+        r#"{"url":"https://h.example/","extra":{"a":1,"a":2}}"#,
+    ] {
+        assert!(load(bag.as_bytes()).is_err(), "{bag}");
+    }
+}
+
+/// PLUGIN-URL-CREDENTIAL: a credential written in `settings.url` is sent exactly as configured or the settings
+/// are refused, and a refusal carries nothing of the credential.
+#[test]
+fn url_credential_refusals_name_no_part_of_the_credential() {
     for url in [
         "https://canary%3Auser:canarypw@canary.example/x",
         "https://canary%FFuser:canarypw@canary.example/x",
@@ -259,44 +282,12 @@ fn url_credential_refusals_carry_nothing_of_the_credential() {
         "https://canary%0Auser:canarypw@canary.example/x",
         "https://canaryuser:canary%7Fpw@canary.example/x",
     ] {
-        let text = refused(&format!(r#"{{"url":"{url}"}}"#));
-        assert!(
-            text.starts_with("webrequest: settings.url "),
-            "{url}: {text}"
-        );
-        assert!(!text.contains("canary"), "{url}: {text}");
+        let Err(why) = target(url) else {
+            panic!("{url} was accepted");
+        };
+        assert!(why.starts_with("webrequest: settings.url "), "{url}: {why}");
+        assert!(!why.contains("canary"), "{url}: {why}");
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        assert!(!refused(&bag).contains("canary"), "{url}");
     }
-}
-
-/// C-ERRORS: `docs/diagnostics.json` (the operator-facing error book) lists exactly the live numbers the
-/// plugin declares in D_ERRORS, and every row's `code` is spelled `BUSBAR-<stamp>-<NNNN>` (the stamp is the
-/// package name, which `plugin!` takes from `CARGO_PKG_NAME`).
-#[test]
-fn diagnostics_json_matches_the_declared_error_numbers() {
-    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
-
-    let file: sonic_rs::Value =
-        sonic_rs::from_slice(include_bytes!("../../../docs/diagnostics.json"))
-            .expect("docs/diagnostics.json is JSON");
-    let rows = file.as_array().expect("docs/diagnostics.json is an array");
-    let mut live: Vec<u16> = Vec::new();
-    for row in rows.iter() {
-        let number = row
-            .get("number")
-            .and_then(|v| v.as_u64())
-            .expect("every row has an integer number");
-        let code = format!("BUSBAR-{}-{number:04}", env!("CARGO_PKG_NAME"));
-        assert_eq!(
-            row.get("code").and_then(|v| v.as_str()),
-            Some(code.as_str())
-        );
-        if !row
-            .get("retired")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            live.push(u16::try_from(number).expect("a declared number fits u16"));
-        }
-    }
-    assert_eq!(live.as_slice(), ERRORS, "docs/diagnostics.json vs D_ERRORS");
 }

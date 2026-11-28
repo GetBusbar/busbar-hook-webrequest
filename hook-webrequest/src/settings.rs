@@ -10,10 +10,12 @@
 //! nothing is converted and nothing is written back.
 
 use base64::Engine as _;
+use busbar_plugin_sdk::codec;
+use busbar_plugin_sdk::json::{
+    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
+};
 use busbar_plugin_sdk::records::Full;
 use busbar_plugin_sdk::secure::SecureVec;
-use percent_encoding::percent_decode;
-use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 use url::Position;
 
 use crate::json;
@@ -45,7 +47,7 @@ impl std::fmt::Debug for Target {
 /// What `settled` writes back after `open` converted an older bag.
 #[derive(Debug)]
 pub(crate) struct Converted {
-    /// The canonical bag: every key but `timeout_ms`, in the operator's order. It carries the url, so it is
+    /// The canonical bag: every key but `timeout_ms`, in key order. It carries the url, so it is
     /// guarded as the target is: wiped when it drops, and its debug form shows a length only.
     pub(crate) config: SecureVec,
     /// The core `limits` fragment the key became (`{"timeout_ms": n}`), `None` for a `null` timeout.
@@ -88,8 +90,12 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
             "{ALIAS}: invalid plugin config: settings must be a JSON object"
         ));
     }
-    let value: sonic_rs::Value = sonic_rs::from_str(text)
-        .map_err(|e| format!("{ALIAS}: invalid plugin config: {}", words(&e)))?;
+    let value: Value = sdk_json::parse_typed(bytes)
+        .map_err(|e| format!("{ALIAS}: invalid plugin config: {}", e.message()))?;
+    // A key stated twice is refused, as before: the tree above keeps the last of a repeated key.
+    if !sdk_json::is_document(bytes) {
+        return Err(shape_refused());
+    }
     let object = value
         .as_object()
         .ok_or_else(|| format!("{ALIAS}: invalid plugin config: settings must be a JSON object"))?;
@@ -172,13 +178,13 @@ fn storage_refused() -> String {
     format!("{ALIAS}: settings storage could not be allocated")
 }
 
-/// `{"k":v,..}` over the kept members, in guarded storage. A member's own text still passes through sonic-rs's
+/// `{"k":v,..}` over the kept members, in guarded storage. A member's own text still passes through the sdk json writer's
 /// String until the shared guarded sink lands.
-fn bag(object: &sonic_rs::Object) -> Result<SecureVec, String> {
+fn bag(object: &sdk_json::Map) -> Result<SecureVec, String> {
     let mut out = SecureVec::new();
     let mut bag = json::Obj::open(&mut out).map_err(|_| storage_refused())?;
     for (key, member) in object.iter().filter(|(key, _)| *key != "timeout_ms") {
-        let member = sonic_rs::to_string(member)
+        let member = sdk_json::to_string(member)
             .map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
         bag.with(key, |out| out.extend(member.as_bytes()).map_err(|_| Full))
             .map_err(|_| storage_refused())?;
@@ -265,29 +271,21 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
     if user.is_empty() && pass.is_none() {
         return Ok(None);
     }
-    // Decode into the final guarded pair; no growing Vec or String receives plaintext.
-    let mut pair = SecureVec::with_capacity(
-        user.len()
-            .saturating_add(pass.map_or(0, str::len))
-            .saturating_add(1),
-    )
-    .map_err(|_| storage_refused())?;
-    for byte in percent_decode(user.as_bytes()) {
-        pair.push(byte).map_err(|_| storage_refused())?;
-    }
-    let user_len = pair.len();
-    pair.push(b':').map_err(|_| storage_refused())?;
-    for byte in percent_decode(pass.unwrap_or("").as_bytes()) {
-        pair.push(byte).map_err(|_| storage_refused())?;
-    }
-    std::str::from_utf8(&pair[..user_len])
-        .and_then(|_| std::str::from_utf8(&pair[user_len + 1..]))
+    // Decode into guarded storage: the sdk's decoder returns wiped buffers, and the pair is one guarded block.
+    let user = codec::percent_decode_lossy(user.as_bytes(), false);
+    let pass = codec::percent_decode_lossy(pass.unwrap_or("").as_bytes(), false);
+    std::str::from_utf8(&user)
+        .and_then(|_| std::str::from_utf8(&pass))
         .map_err(|_| format!("{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"))?;
-    if pair[..user_len].iter().any(u8::is_ascii_control)
-        || pair[user_len + 1..].iter().any(u8::is_ascii_control)
-    {
+    if user.iter().any(u8::is_ascii_control) || pass.iter().any(u8::is_ascii_control) {
         return Err(control_refused());
     }
+    let mut pair =
+        SecureVec::with_capacity(user.len().saturating_add(pass.len()).saturating_add(1))
+            .map_err(|_| storage_refused())?;
+    pair.extend(&user).map_err(|_| storage_refused())?;
+    pair.push(b':').map_err(|_| storage_refused())?;
+    pair.extend(&pass).map_err(|_| storage_refused())?;
     let encoded_len = base64::encoded_len(pair.len(), true).ok_or_else(storage_refused)?;
     const BASIC_PREFIX: &[u8] = b"Basic ";
     let header_len = encoded_len
@@ -343,21 +341,4 @@ fn scheme_echo(raw: &str, parsed: bool) -> &'static str {
     } else {
         "***"
     }
-}
-
-/// sonic-rs's words for `e`, without the ` at line L column C` and input fragment it appends: the fragment
-/// would echo the bag, and the url and credential it carries (busbar#448 proposes one shared helper).
-fn words(e: &sonic_rs::Error) -> String {
-    let text = e.to_string();
-    if e.line() == 0 {
-        return text;
-    }
-    let position = format!(" at line {} column {}", e.line(), e.column());
-    text.match_indices(&position)
-        .map(|(at, _)| at)
-        .find(|&at| {
-            let rest = &text[at + position.len()..];
-            rest.is_empty() || rest.starts_with("\n\n\t")
-        })
-        .map_or_else(|| text.clone(), |at| text[..at].to_owned())
 }
