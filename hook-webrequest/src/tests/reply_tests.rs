@@ -3,8 +3,8 @@
 
 //! The reply rules: the status rule, the caps, and what the target's JSON means as a verdict.
 
-use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
-use busbar_plugin_abi::records::Records;
+use busbar_plugin_sdk::hook::{self, tag as htag, Verdict};
+use busbar_plugin_sdk::records::Records;
 
 use crate::reply::*;
 
@@ -195,7 +195,7 @@ fn rewrites_lower_to_an_opaque_document() {
     }
 }
 
-fn verdict_of(reply: &busbar_plugin_abi::records::Reply) -> Verdict {
+fn verdict_of(reply: &busbar_plugin_sdk::records::Reply) -> Verdict {
     Records::new(reply.as_bytes())
         .map(|r| r.unwrap())
         .find(|r| r.tag == htag::VERDICT)
@@ -278,7 +278,7 @@ fn answers_carry_the_verdict_and_its_data() {
 /// Only an error status is a backend status: a count of bytes in the failure's words is not one.
 #[test]
 fn only_an_error_status_states_a_backend_status() {
-    use busbar_plugin_abi::fail::fact::FACT_BACKEND_STATUS;
+    use busbar_plugin_sdk::fail::fact::FACT_BACKEND_STATUS;
     let fail =
         |status, body: &[u8]| crate::forwarder::reply_failed(interpret(status, body).unwrap_err());
     assert_eq!(

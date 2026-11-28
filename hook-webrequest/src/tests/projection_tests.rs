@@ -4,8 +4,8 @@
 //! The projection golden, held in this plugin: the generic view's records as JSON, byte for byte (keys in byte
 //! order with `op` last; an optional member present exactly when its record or presence bit is).
 
-use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec};
-use busbar_plugin_abi::records::{Reply, Writer as _};
+use busbar_plugin_sdk::hook::{self, tag as htag, BudgetRec, CandidateRec};
+use busbar_plugin_sdk::records::{Reply, Writer as _};
 
 use crate::projection::{write, Op};
 
@@ -274,7 +274,7 @@ fn projection_bytes_have_shared_sdk_custody() {
         v.put(htag::CONTENT, br#"{"x":["a\n",{"text":"b\""}]}"#)
             .unwrap();
     });
-    let body: busbar_plugin_abi::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
+    let body: busbar_plugin_sdk::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
     let body = std::str::from_utf8(&body).unwrap();
     assert!(body.contains(r#""content":{"x":["a\n",{"text":"b\""}]}"#));
     assert!(body.ends_with(r#","op":"transform"}"#));

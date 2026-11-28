@@ -10,8 +10,8 @@
 //! replacement content document, opaque to this hook, which core hands to the plane that declared its type. A
 //! reject or restrict always takes precedence.
 
-use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
-use busbar_plugin_abi::records::{Full, Reply, Writer as _};
+use busbar_plugin_sdk::hook::{self, tag as htag, Verdict};
+use busbar_plugin_sdk::records::{Full, Reply, Writer as _};
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 
 use crate::ALIAS;

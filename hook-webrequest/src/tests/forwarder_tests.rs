@@ -4,9 +4,9 @@
 //! The FETCH the forwarder states: its headers (the url's credential rides as the last one), and a failed FETCH
 //! as the hook failing under 7151 with the failure's own status and code.
 
-use busbar_plugin_abi::fail::{failed, refused};
-use busbar_plugin_abi::need::need::NeedErr;
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::fail::{failed, refused};
+use busbar_plugin_sdk::need::need::NeedErr;
+use busbar_plugin_sdk::types::Status;
 
 use crate::forwarder::{forward_failed, headers, transport_text};
 use crate::reply::cap_exceeded;

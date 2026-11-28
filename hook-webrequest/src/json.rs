@@ -6,8 +6,8 @@
 
 use std::io::Write as _;
 
-use busbar_plugin_abi::records::Full;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::records::Full;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// `text` as a JSON string, escaped as serde_json escapes it.
 pub(crate) fn string(out: &mut impl std::io::Write, text: &str) -> Result<(), Full> {

@@ -10,8 +10,8 @@
 //! nothing is converted and nothing is written back.
 
 use base64::Engine as _;
-use busbar_plugin_abi::records::Full;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::records::Full;
+use busbar_plugin_sdk::secure::SecureVec;
 use percent_encoding::percent_decode;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 use url::Position;
@@ -297,7 +297,7 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
     header.extend(BASIC_PREFIX).map_err(|_| storage_refused())?;
     // The base64 encoder borrows initialized guarded bytes and never produces an owned String.
     header
-        .read_into(encoded_len, busbar_plugin_abi::secure::Tail::Wipe, |tail| {
+        .read_into(encoded_len, busbar_plugin_sdk::secure::Tail::Wipe, |tail| {
             base64::engine::general_purpose::STANDARD
                 .encode_slice(&pair, tail)
                 .map_err(|_| std::io::Error::other("Basic encoding size"))

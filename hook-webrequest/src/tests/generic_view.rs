@@ -7,8 +7,8 @@
 //! as those records; no word of one plane's request format (model, pool, ingress protocol, messages, system,
 //! stream) is invented by the hook. A rewrite reply is the plane's document, carried opaque.
 
-use busbar_plugin_abi::hook::{self, tag as htag, CandidateRec, CostTermRec};
-use busbar_plugin_abi::records::{Reply, Writer as _};
+use busbar_plugin_sdk::hook::{self, tag as htag, CandidateRec, CostTermRec};
+use busbar_plugin_sdk::records::{Reply, Writer as _};
 
 use crate::projection::{write, Op};
 use crate::reply::{lower_rewrite, Rewrite};

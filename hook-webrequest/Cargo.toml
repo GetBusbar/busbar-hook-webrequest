@@ -16,7 +16,7 @@ workspace = true
 
 [dependencies]
 # The ONE busbar crate this plugin names: the MIN-3 plugin interface (kind trait, `plugin!`, records, Need steps).
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # The configuration and reply reader (AGREED 223: the JSON seam is sonic-rs; no serde_json in a plugin).
 sonic-rs = { workspace = true }
 # The one URL grammar (WHATWG), the same crate reqwest parsed the operator's URL with in 1.5.5.
@@ -28,6 +28,5 @@ base64 = { workspace = true }
 ryu = { workspace = true }
 
 [dev-dependencies]
-busbar-plugin-test = { workspace = true }
 # Tests only: the status-code reason phrases the 1.5.5 error text used, which this plugin words itself.
 http = { workspace = true }

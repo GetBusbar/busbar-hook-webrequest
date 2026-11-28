@@ -5,7 +5,7 @@
 //! conversion (IF §7.2, WBS rule 14: the timeout is core's `limits.timeout_ms` now).
 
 use crate::settings::{load, target, MAX_TIMEOUT_MS};
-use crate::TIMEOUT_CLAMPED;
+use crate::{ERRORS, TIMEOUT_CLAMPED};
 
 fn refused(text: &str) -> String {
     load(text.as_bytes())
@@ -139,7 +139,7 @@ fn the_debug_form_of_a_target_shows_nothing() {
 /// The URL and its Basic value stay in the SDK's guarded owner, including long UTF-8 credentials.
 #[test]
 fn target_bytes_have_shared_sdk_custody() {
-    fn guarded(_: &busbar_plugin_abi::secure::SecureVec) {}
+    fn guarded(_: &busbar_plugin_sdk::secure::SecureVec) {}
     let target = target("https://user:p%40ss@h.example/hook?x=1#frag").unwrap();
     guarded(&target.url);
     guarded(target.authorization.as_ref().unwrap());
@@ -244,4 +244,59 @@ fn a_raw_control_in_the_userinfo_is_refused_however_the_slashes_are_written() {
         );
     }
     assert!(target("https:///h.example/a\tb").is_ok());
+}
+
+/// PLUGIN-URL-CREDENTIAL (former `hook-webrequest-plugin/tests/url_credential.rs`): every credential refusal
+/// stops `load` (which `check` and `open` both run), starts with `webrequest: settings.url ` and carries nothing
+/// of the credential. A refused `load` returns no target, so nothing can be fetched.
+#[test]
+fn url_credential_refusals_carry_nothing_of_the_credential() {
+    for url in [
+        "https://canary%3Auser:canarypw@canary.example/x",
+        "https://canary%FFuser:canarypw@canary.example/x",
+        "https://canaryuser:canarypw%FF@canary.example/x",
+        "https://canary/en@canary.example/x",
+        "https://canary%0Auser:canarypw@canary.example/x",
+        "https://canaryuser:canary%7Fpw@canary.example/x",
+    ] {
+        let text = refused(&format!(r#"{{"url":"{url}"}}"#));
+        assert!(
+            text.starts_with("webrequest: settings.url "),
+            "{url}: {text}"
+        );
+        assert!(!text.contains("canary"), "{url}: {text}");
+    }
+}
+
+/// C-ERRORS: `docs/diagnostics.json` (the operator-facing error book) lists exactly the live numbers the
+/// plugin declares in D_ERRORS, and every row's `code` is spelled `BUSBAR-<stamp>-<NNNN>` (the stamp is the
+/// package name, which `plugin!` takes from `CARGO_PKG_NAME`).
+#[test]
+fn diagnostics_json_matches_the_declared_error_numbers() {
+    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+
+    let file: sonic_rs::Value =
+        sonic_rs::from_slice(include_bytes!("../../../docs/diagnostics.json"))
+            .expect("docs/diagnostics.json is JSON");
+    let rows = file.as_array().expect("docs/diagnostics.json is an array");
+    let mut live: Vec<u16> = Vec::new();
+    for row in rows.iter() {
+        let number = row
+            .get("number")
+            .and_then(|v| v.as_u64())
+            .expect("every row has an integer number");
+        let code = format!("BUSBAR-{}-{number:04}", env!("CARGO_PKG_NAME"));
+        assert_eq!(
+            row.get("code").and_then(|v| v.as_str()),
+            Some(code.as_str())
+        );
+        if !row
+            .get("retired")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            live.push(u16::try_from(number).expect("a declared number fits u16"));
+        }
+    }
+    assert_eq!(live.as_slice(), ERRORS, "docs/diagnostics.json vs D_ERRORS");
 }

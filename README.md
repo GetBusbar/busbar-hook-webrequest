@@ -26,8 +26,7 @@ It implements the hook kind's `Hook` trait (`on_io`, via
 `plugin!`) and has both doors: built as a `cdylib` with the `dropped-in` feature it is a signed tarball
 busbar `dlopen`s in-process (never spawned as a separate process), and as
 an `rlib` a busbar build can link it — the same boundary
-either way. `hook-webrequest-plugin/tests/conformance.rs` runs the SDK's hook and migrate suites over the image and checks both images'
-kind ABI, layout, statement and declared needs.
+either way. `testing/conformance/cases.toml` states the hook and migrate conformance cases, which CI runs with `busbar-plugin-conformance` against the built image.
 
 
 - **Migration** off the retired socket/webhook hook transport: point
@@ -102,16 +101,14 @@ pins the version CI uses).
 
 ```sh
 cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in      # cdylib: target/release/libbusbar_hook_webrequest_plugin.{so,dylib}
-cargo test                 # unit tests and the linked/dropped-in conformance suites
+cargo test                 # unit tests (conformance runs in CI from testing/conformance/cases.toml)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
 ### Dependencies
 
-The one busbar crate this plugin names is `busbar-plugin-abi` (plus
-`busbar-plugin-test`, dev-only, for the conformance suites and the test
-host) — a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
+The one busbar crate this plugin names is `busbar-plugin-sdk`, a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
 pinned to a core revision in the workspace `Cargo.toml`. CI checks that
 every manifest rev and the lockfile agree with that pin.
 
@@ -152,15 +149,7 @@ for the `hooks:` wiring (`kind: hook`, `settings: { url: ... }`).
 settings document, the credential rules and the 1.x `timeout_ms` conversion, `projection_tests.rs`
 and `generic_view.rs` the op envelope built from the hook view, `reply_tests.rs` the status rule,
 the caps and the reply's meaning as a verdict, and `forwarder_tests.rs` the FETCH headers and how a
-failed FETCH fails the hook) and the plugin crate's integration tests
-(`hook-webrequest-plugin/tests/`):
-
-- `conformance.rs`: the SDK's hook suite and `migrate` suite over the image, with and without a
-  credential in the url, against a scripted `FakeNeeds` target;
-- `url_credential.rs`: a credential refusal stops `check` and `open` with R_CONFIG, echoes none of
-  the credential and sends nothing;
-- `errors.rs`: `docs/diagnostics.json` against the declared error numbers;
-- `abi_scan.rs`: no test-reachable file holds `unsafe` or a raw back door the safe test host replaces.
+failed FETCH fails the hook). `settings_tests.rs` also holds the URL-credential refusals and the `docs/diagnostics.json` check against the declared error numbers. The hook suite, migration and credential-refusal cases are data in `testing/conformance/cases.toml`.
 
 ## Differences from 1.5.5
 

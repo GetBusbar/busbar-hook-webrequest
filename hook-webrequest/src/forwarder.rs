@@ -3,14 +3,14 @@
 
 //! The `Hook` impl: one `on_io` over the view, one FETCH, one verdict.
 
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::hook::{self, Hook};
-use busbar_plugin_abi::host::{level, Host, HostExt as _};
-use busbar_plugin_abi::need::need::{fetch, fetch_status, Fetch, Fetched, NeedErr};
-use busbar_plugin_abi::need::{egress, ChainBytes, TrustHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out, Reply};
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::hook::{self, Hook};
+use busbar_plugin_sdk::host::{level, Host, HostExt as _};
+use busbar_plugin_sdk::need::need::{fetch, fetch_status, Fetch, Fetched, NeedErr};
+use busbar_plugin_sdk::need::{egress, ChainBytes, TrustHandle};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{core_cfg, settled, Full, Out, Reply};
+use busbar_plugin_sdk::types::Status;
 
 use crate::projection::{self, Op};
 use crate::reply::{self, Failure, MAX_REPLY_BYTES};
@@ -75,7 +75,7 @@ impl Open for Webrequest {
             .facts(hook::FB_WANTS_CONTENT)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
-            .endpoint_path(busbar_plugin_abi::records::endpoint_purpose::FETCH, "/url")
+            .endpoint_path(busbar_plugin_sdk::records::endpoint_purpose::FETCH, "/url")
             .errors(ERRORS)
             .item(hook::tag::D_POINTS, &points());
     }

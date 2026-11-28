@@ -57,4 +57,4 @@ pub const ERRORS: &[u16] = &[
 
 // The hook kind, this type, and its former names: `module: webrequest` and the 1.5.5 name `busbar-webrequest`
 // find this plugin (IF §12.10 item 2).
-busbar_plugin_abi::plugin!(Hook, Webrequest, former_names: "webrequest,busbar-webrequest");
+busbar_plugin_sdk::plugin!(Hook, Webrequest, former_names: "webrequest,busbar-webrequest");
