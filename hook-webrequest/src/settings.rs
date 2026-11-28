@@ -16,7 +16,7 @@ use busbar_plugin_sdk::records::Full;
 use busbar_plugin_sdk::secure::{SecureString, SecureVec};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::cell::Cell;
-use url::Position;
+use std::ops::Range;
 
 use crate::json;
 use crate::{ALIAS, TIMEOUT_CLAMPED};
@@ -385,6 +385,143 @@ fn bag(doc: &Doc) -> Result<SecureVec, String> {
     Ok(out)
 }
 
+/// The url text with its userinfo cut out, and where the userinfo stood.
+pub(crate) struct Split {
+    /// The url as written minus `userinfo@`, in guarded storage: the only text a URL parser is given.
+    pub(crate) bare: SecureVec,
+    /// The userinfo (`user:password`, as written, still percent-encoded) as a byte range of the text split.
+    pub(crate) userinfo: Option<Range<usize>>,
+    /// The whole authority (`userinfo@host:port`) as a byte range of the text split.
+    authority: Option<Range<usize>>,
+}
+
+/// Whether `c` is a character the WHATWG parser removes from its input wherever it stands.
+const fn removed(c: u8) -> bool {
+    matches!(c, b'\t' | b'\r' | b'\n')
+}
+
+/// Cut the userinfo out of `raw` by the parser's own authority rules, without building a copy of it: the authority
+/// is what follows the scheme's `:` (for `http`, `https`, `ws`, `wss` and `ftp` after any run of `/` and `\`, for
+/// any other scheme after `//`) up to the first `/`, `\` (special schemes), `?` or `#`, and the userinfo is
+/// everything before the last `@` in it, so an `@` in a password and an IPv6 host need no special case. A text with
+/// no authority comes back whole.
+///
+/// # Errors
+/// Storage for the guarded copy could not be allocated.
+pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
+    let bytes = raw.as_bytes();
+    let whole = |authority: Option<Range<usize>>| -> Result<Split, String> {
+        Ok(Split {
+            bare: SecureVec::from(bytes),
+            userinfo: None,
+            authority,
+        })
+    };
+    // The parser trims leading C0 controls and spaces, then reads the scheme.
+    let lead = bytes.iter().take_while(|c| **c <= b' ').count();
+    let mut scheme = [0u8; 5];
+    let mut len = 0usize;
+    let mut colon = None;
+    for (at, &c) in bytes.iter().enumerate().skip(lead) {
+        if removed(c) {
+            continue;
+        }
+        if c == b':' && len > 0 {
+            colon = Some(at);
+            break;
+        }
+        let valid = if len == 0 {
+            c.is_ascii_alphabetic()
+        } else {
+            c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')
+        };
+        if !valid {
+            break;
+        }
+        if let Some(slot) = scheme.get_mut(len) {
+            *slot = c.to_ascii_lowercase();
+        }
+        len += 1;
+    }
+    let Some(colon) = colon else {
+        return whole(None);
+    };
+    let special = matches!(
+        scheme.get(..len),
+        Some(b"http" | b"https" | b"ws" | b"wss" | b"ftp")
+    );
+    let after = colon + 1;
+    let start = if special {
+        // Any run of `/` and `\` (with the removed characters between) is skipped; the authority starts after
+        // the last slash of it.
+        let run = bytes[after..]
+            .iter()
+            .take_while(|c| matches!(c, b'/' | b'\\') || removed(**c))
+            .count();
+        bytes[after..after + run]
+            .iter()
+            .rposition(|c| matches!(c, b'/' | b'\\'))
+            .map_or(after, |last| after + last + 1)
+    } else {
+        let mut slashes = bytes[after..]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !removed(**c));
+        match (slashes.next(), slashes.next()) {
+            (Some((_, b'/')), Some((second, b'/'))) => after + second + 1,
+            _ => return whole(None),
+        }
+    };
+    let end = bytes[start..]
+        .iter()
+        .position(|c| matches!(c, b'/' | b'?' | b'#') || (special && *c == b'\\'))
+        .map_or(bytes.len(), |at| start + at);
+    let authority = start..end;
+    let Some(at) = bytes[start..end].iter().rposition(|c| *c == b'@') else {
+        return whole(Some(authority));
+    };
+    let mut bare = SecureVec::with_capacity(bytes.len() - at - 1).map_err(|_| storage_refused())?;
+    bare.extend(&bytes[..start])
+        .map_err(|_| storage_refused())?;
+    bare.extend(&bytes[start + at + 1..])
+        .map_err(|_| storage_refused())?;
+    Ok(Split {
+        bare,
+        userinfo: Some(start..start + at),
+        authority: Some(authority),
+    })
+}
+
+/// A url the parser has read, which never held a credential, and where the credential stood in the text as written.
+pub(crate) struct Parsed {
+    pub(crate) url: url::Url,
+    /// The userinfo as written, a byte range of the text parsed.
+    pub(crate) userinfo: Option<Range<usize>>,
+    authority: Option<Range<usize>>,
+}
+
+/// Parse `raw` with the userinfo removed first: the URL parser keeps its own copy of every part it reads, and that
+/// copy is never wiped, so it is only ever given the url without the credential. A url that still holds an `@` after
+/// the userinfo is cut is ambiguous and refused before any parser reads it.
+///
+/// # Errors
+/// The refusal text, which echoes nothing of the url but its scheme.
+pub(crate) fn parsed(raw: &str) -> Result<Parsed, String> {
+    let split = split_userinfo(raw)?;
+    let bare = std::str::from_utf8(&split.bare)
+        .map_err(|_| format!("{ALIAS}: settings.url is not a valid URL"))?;
+    if bare.contains('@') {
+        return Err(ambiguous(raw, &split));
+    }
+    let url = url::Url::parse(bare)
+        .map_err(|e| format!("{ALIAS}: settings.url is not a valid URL: {e}"))?;
+    Ok(Parsed {
+        url,
+        userinfo: split.userinfo,
+        authority: split.authority,
+    })
+}
+
 /// The target for the operator's url text: syntax, scheme, credential ambiguity and the Basic credential.
 /// Where the URL may point (loopback, private, metadata hosts; plaintext) is core's judgement of the endpoint
 /// `check` states, never this plugin's.
@@ -395,11 +532,11 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
     if raw.trim().is_empty() {
         return Err(format!("{ALIAS}: settings.url is required"));
     }
-    let parsed = url::Url::parse(raw);
-    if let Some(refusal) = ambiguous(raw, parsed.as_ref().ok()) {
-        return Err(refusal);
-    }
-    let mut url = parsed.map_err(|e| format!("{ALIAS}: settings.url is not a valid URL: {e}"))?;
+    let Parsed {
+        mut url,
+        userinfo,
+        authority,
+    } = parsed(raw)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "{ALIAS}: settings.url must be an http:// or https:// URL (got '{}')",
@@ -412,23 +549,22 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
             scheme_echo(raw, true)
         ));
     }
-    if url
-        .username()
-        .as_bytes()
-        .windows(3)
-        .any(|w| w.eq_ignore_ascii_case(b"%3a"))
-    {
-        return Err(format!(
-            "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
-        ));
+    let mut authorization = None;
+    if let Some(userinfo) = userinfo {
+        let info = &raw[userinfo];
+        let user = info.split_once(':').map_or(info, |(user, _)| user);
+        if encoded_colon(user) {
+            return Err(format!(
+                "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
+            ));
+        }
+        // The parser drops a raw tab, CR or LF wherever it stands: one in the authority is no credential's.
+        if authority.is_some_and(|range| raw[range].contains(['\t', '\r', '\n'])) {
+            return Err(control_refused());
+        }
+        authorization = basic_authorization(info)?;
     }
-    if dropped_userinfo_control(raw) {
-        return Err(control_refused());
-    }
-    let authorization = basic_authorization(&url)?;
     // The FETCH carries the credential as a header, never in the URL, and the fragment never goes on the wire.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
     url.set_fragment(None);
     Ok(Target {
         url: SecureVec::from(url.as_str().as_bytes()),
@@ -440,32 +576,25 @@ fn control_refused() -> String {
     format!("{ALIAS}: settings.url userinfo holds a control character, which Basic authorization cannot carry (RFC 7617)")
 }
 
-/// Whether the authority as written holds a userinfo with a raw tab, CR or LF, which the URL parser silently drops.
-///
-/// For `http`/`https` the parser skips any run of `/` and `\` after the scheme's `:` (`https:///`, `https:\\`,
-/// `https:/` and `https:` all name the same authority), so the authority starts after the last slash of that
-/// run, not after a literal `://`. A control character inside the run is dropped with it and is no userinfo.
-fn dropped_userinfo_control(raw: &str) -> bool {
-    let rest = raw.split_once(':').map_or(raw, |(_, rest)| rest);
-    let lead = rest.len() - rest.trim_start_matches(['/', '\\', '\t', '\r', '\n']).len();
-    let start = rest[..lead].rfind(['/', '\\']).map_or(0, |at| at + 1);
-    let authority = rest[start..]
-        .split(['/', '\\', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    authority.contains('@') && authority.contains(['\t', '\r', '\n'])
+/// Whether `user` holds an encoded `:` (`%3a` in any case, the parser's removed characters aside).
+fn encoded_colon(user: &str) -> bool {
+    let mut window = [0u8; 3];
+    user.bytes().filter(|c| !removed(*c)).any(|c| {
+        window = [window[1], window[2], c];
+        window[0] == b'%' && window[1] == b'3' && window[2].eq_ignore_ascii_case(&b'a')
+    })
 }
 
-/// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo; a header for a non-empty username or a
-/// present password.
-fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
-    let (user, pass) = (url.username(), url.password());
-    if user.is_empty() && pass.is_none() {
+/// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo as written; a header for a non-empty username
+/// or a non-empty password. Every intermediate is guarded storage.
+fn basic_authorization(info: &str) -> Result<Option<SecureVec>, String> {
+    let (user, pass) = info.split_once(':').unwrap_or((info, ""));
+    if user.is_empty() && pass.is_empty() {
         return Ok(None);
     }
     // Decode into guarded storage: the sdk's decoder returns wiped buffers, and the pair is one guarded block.
     let user = codec::percent_decode_lossy(user.as_bytes(), false);
-    let pass = codec::percent_decode_lossy(pass.unwrap_or("").as_bytes(), false);
+    let pass = codec::percent_decode_lossy(pass.as_bytes(), false);
     std::str::from_utf8(&user)
         .and_then(|_| std::str::from_utf8(&pass))
         .map_err(|_| format!("{ALIAS}: settings.url userinfo must decode to valid UTF-8; credentials cannot be omitted or shortened"))?;
@@ -499,19 +628,50 @@ fn basic_authorization(url: &url::Url) -> Result<Option<SecureVec>, String> {
 
 /// The ambiguous-URL refusal: an `@` after the host (`https://tok/en@hooks.example/x`), a credential holding an
 /// unescaped `/`, `?` or `#`, which a parser reads as host `tok` and a path, so the credential would be dialled as
-/// a host. An `@` meant for the path is written `%40`. A url that does not parse and holds an `@` anywhere is
-/// refused the same way. Echoes nothing of the text but its scheme.
-fn ambiguous(raw: &str, parsed: Option<&url::Url>) -> Option<String> {
-    let from_path = match parsed {
-        Some(url) => &url[Position::BeforePath..],
-        None => raw,
+/// a host. An `@` meant for the path is written `%40`. A url with no authority that holds an `@` is refused the
+/// same way. Echoes nothing of the text but its scheme.
+fn ambiguous(raw: &str, split: &Split) -> String {
+    format!(
+        "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{}'); write an '@' meant for the path as %40",
+        scheme_echo(raw, host_port_reads(raw, split))
+    )
+}
+
+/// Whether the host and port of the authority are well formed, so a parser would have read the url (the refusal
+/// words differ by it). Judged on the text as written, so no parser holds a copy of what may be a credential.
+fn host_port_reads(raw: &str, split: &Split) -> bool {
+    let Some(authority) = &split.authority else {
+        return true;
     };
-    from_path.contains('@').then(|| {
-        format!(
-            "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{}'); write an '@' meant for the path as %40",
-            scheme_echo(raw, parsed.is_some())
-        )
-    })
+    let from = split
+        .userinfo
+        .as_ref()
+        .map_or(authority.start, |u| u.end + 1);
+    let host_port = &raw[from..authority.end];
+    let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
+        let Some((v6, tail)) = inner.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(port) => ("h", port),
+            None if tail.is_empty() => ("h", ""),
+            None => return false,
+        }
+    } else {
+        host_port.split_once(':').unwrap_or((host_port, ""))
+    };
+    !host.is_empty()
+        && !host.chars().any(|c| {
+            c.is_ascii_control()
+                || matches!(
+                    c,
+                    ' ' | '#' | '/' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+                )
+        })
+        && (port.is_empty() || port.parse::<u16>().is_ok())
 }
 
 /// The scheme `raw` starts with when it is `http` or `https`, as `scheme://***` (parsed) or `scheme:***`;
