@@ -1,6 +1,10 @@
 format = "busbar.conformance.cases/1"
 kind = "hook"
 
+# Former tests/abi_scan.rs: the engine R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
 [describe]
 name = "busbar-hook-webrequest"
 schema = true
@@ -121,6 +125,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "a credential refusal: https://canary%FFuser:canarypw@canary.example/x"
@@ -129,6 +134,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "a credential refusal: https://canaryuser:canarypw%FF@canary.example/x"
@@ -137,6 +143,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "a credential refusal: https://canary/en@canary.example/x"
@@ -145,6 +152,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "a credential refusal: https://canary%0Auser:canarypw@canary.example/x"
@@ -153,6 +161,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "a credential refusal: https://canaryuser:canary%7Fpw@canary.example/x"
@@ -161,6 +170,7 @@ call = "both"
 expect = "config"
 code = "R_CONFIG"
 text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
 
 [[open]]
 name = "an https url opens"

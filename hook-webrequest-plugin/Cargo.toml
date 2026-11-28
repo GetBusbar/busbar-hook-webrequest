@@ -28,6 +28,3 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-webrequest = { path = "../hook-webrequest" }
 busbar-plugin-sdk = { workspace = true }
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_WEBREQUEST_CDYLIB"]
