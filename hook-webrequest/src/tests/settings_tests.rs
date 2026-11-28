@@ -291,3 +291,26 @@ fn url_credential_refusals_name_no_part_of_the_credential() {
         assert!(!refused(&bag).contains("canary"), "{url}");
     }
 }
+
+/// The bag is read in one pass: the url lands in guarded text (an escaped url included), and the document's own
+/// refusals (a repeated key at any depth, trailing bytes, nesting past the bound) come from that same pass.
+#[test]
+fn the_bag_is_read_once_and_the_url_is_held_guarded() {
+    fn guarded(_: &busbar_plugin_sdk::secure::SecureString) {}
+    let doc = crate::settings::read(br#"{"url":"https://u:p@h.example/x","zeta":1}"#).unwrap();
+    let url = doc.url().expect("the url is present");
+    guarded(url);
+    assert_eq!(url.as_str(), "https://u:p@h.example/x");
+    for bag in [
+        r#"{"url":"https://h.example/","extra":{"a":1,"a":2}}"#,
+        r#"{"url":"https://h.example/"} x"#,
+    ] {
+        assert!(crate::settings::read(bag.as_bytes()).is_err(), "{bag}");
+    }
+    let deep = format!(
+        r#"{{"url":"https://h.example/","x":{}1{}}}"#,
+        "[".repeat(300),
+        "]".repeat(300)
+    );
+    assert!(crate::settings::read(deep.as_bytes()).is_err());
+}
