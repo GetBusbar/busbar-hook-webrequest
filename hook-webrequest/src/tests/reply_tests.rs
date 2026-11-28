@@ -97,8 +97,8 @@ fn the_body_cap_and_the_depth_guard_refuse_before_parsing() {
         .unwrap_err()
         .text
         .contains("max nesting depth"));
-    assert!(exceeds_max_depth(b"[[[1]]]", 2));
-    assert!(!exceeds_max_depth(br#"["[[[[", "]]]]"]"#, 2));
+    assert!(sdk_json::exceeds_max_depth(b"[[[1]]]", 2));
+    assert!(!sdk_json::exceeds_max_depth(br#"["[[[[", "]]]]"]"#, 2));
 }
 
 #[test]
@@ -324,15 +324,15 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
     let past_cap = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_REPLY_BYTES - 7));
     assert_eq!(ok(past_cap.as_bytes()).unwrap_err().text, cap_exceeded());
     let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-    assert!(!exceeds_max_depth(
-        nest(MAX_REPLY_DEPTH).as_bytes(),
-        MAX_REPLY_DEPTH
+    assert!(!sdk_json::exceeds_max_depth(
+        nest(sdk_json::MAX_JSON_DEPTH).as_bytes(),
+        sdk_json::MAX_JSON_DEPTH
     ));
-    assert!(exceeds_max_depth(
-        nest(MAX_REPLY_DEPTH + 1).as_bytes(),
-        MAX_REPLY_DEPTH
+    assert!(sdk_json::exceeds_max_depth(
+        nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes(),
+        sdk_json::MAX_JSON_DEPTH
     ));
-    assert!(ok(nest(MAX_REPLY_DEPTH + 1).as_bytes())
+    assert!(ok(nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes())
         .unwrap_err()
         .text
         .contains("max nesting depth"));
@@ -341,8 +341,8 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
 /// Inside a string an escaped quote does not end it and an escaped backslash does not escape the closing quote.
 #[test]
 fn the_depth_scan_reads_string_escapes() {
-    assert!(!exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
-    assert!(exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
+    assert!(!sdk_json::exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
+    assert!(sdk_json::exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
 }
 
 /// `"abstain": null` is not stated, as every other optional member's null is.
