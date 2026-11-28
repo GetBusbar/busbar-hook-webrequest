@@ -185,3 +185,11 @@ expect = "config"
 code = "R_CONFIG"
 text = "settings.url is required"
 
+
+# The password of a url credential is held in wiped storage from the settings read to the close: no copy of it
+# (the parser's included) is left in process memory.
+[[open]]
+name = "a url password is wiped when the instance closes"
+settings = '{"url":"https://user:{canary}@hooks.example/hook"}'
+expect = "ok"
+observe = { wipe = true }

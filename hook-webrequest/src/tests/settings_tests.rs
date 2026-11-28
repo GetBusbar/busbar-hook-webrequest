@@ -314,3 +314,93 @@ fn the_bag_is_read_once_and_the_url_is_held_guarded() {
     );
     assert!(crate::settings::read(deep.as_bytes()).is_err());
 }
+
+/// The userinfo is cut out of the text before any URL parser sees it: `bare` is the url without it, and
+/// `userinfo` is where it stood in the text as written (a range, never a copy).
+#[test]
+fn the_userinfo_splitter_handles_every_form_of_the_authority() {
+    use crate::settings::split_userinfo;
+    // (as written, the url without userinfo, the userinfo as written or None)
+    let cases: [(&str, &str, Option<&str>); 12] = [
+        (
+            "https://u:p@h.example/x",
+            "https://h.example/x",
+            Some("u:p"),
+        ),
+        (
+            "https://us%40er:p%3Ass@h.example/",
+            "https://h.example/",
+            Some("us%40er:p%3Ass"),
+        ),
+        (
+            "https://u:p@ss@h.example/x",
+            "https://h.example/x",
+            Some("u:p@ss"),
+        ),
+        (
+            "https://u:p@h.example/a@b?c=d@e#f@g",
+            "https://h.example/a@b?c=d@e#f@g",
+            Some("u:p"),
+        ),
+        (
+            "https://u:p@[::1]:8080/x",
+            "https://[::1]:8080/x",
+            Some("u:p"),
+        ),
+        ("https://[::1]:8080/x", "https://[::1]:8080/x", None),
+        ("https://h.example/x", "https://h.example/x", None),
+        ("https://h.example/?a=b@c", "https://h.example/?a=b@c", None),
+        ("https://@h.example/", "https://h.example/", Some("")),
+        ("https://:@h.example/", "https://h.example/", Some(":")),
+        (
+            "https:\\\\u:p@h.example\\x",
+            "https:\\\\h.example\\x",
+            Some("u:p"),
+        ),
+        ("HTTPS://u@h.example", "HTTPS://h.example", Some("u")),
+    ];
+    for (raw, bare, userinfo) in cases {
+        let split = split_userinfo(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+        assert_eq!(split.bare.as_slice(), bare.as_bytes(), "{raw:?}");
+        assert_eq!(split.userinfo.map(|range| &raw[range]), userinfo, "{raw:?}");
+    }
+}
+
+/// The text handed to `url::Url` carries no userinfo, so the parser keeps no copy of a credential.
+#[test]
+fn the_url_the_parser_sees_carries_no_userinfo() {
+    use crate::settings::parsed;
+    for (raw, pass) in [
+        ("https://user:hunter2@h.example/hook", "hunter2"),
+        ("https://user:hun%40ter2@h.example/hook", "hun%40ter2"),
+        ("https://user:hun@ter2@h.example/hook", "hun@ter2"),
+        ("https://user:hunter2@[::1]:8443/hook", "hunter2"),
+    ] {
+        let p = parsed(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+        assert_eq!(p.url.username(), "", "{raw:?}");
+        assert_eq!(p.url.password(), None, "{raw:?}");
+        assert!(!p.url.as_str().contains(pass), "{raw:?}");
+        assert!(!p.url.as_str().contains("user"), "{raw:?}");
+        assert_eq!(
+            p.userinfo.map(|range| &raw[range]),
+            Some(&raw[raw.find("user").unwrap()..raw.rfind('@').unwrap()]),
+            "{raw:?}"
+        );
+    }
+}
+
+/// The credential reaches the header from the text as written: an '@' in the password and an IPv6 host.
+#[test]
+fn an_at_in_the_password_and_an_ipv6_host_keep_their_meaning() {
+    let t = target("https://u:p@ss@h.example/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://h.example/x");
+    // base64("u:p@ss")
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dTpwQHNz"[..]));
+    let t = target("https://u:p@[::1]:8080/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://[::1]:8080/x");
+    // base64("u:p")
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dTpw"[..]));
+    let t = target("https://[::1]:8080/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://[::1]:8080/x");
+    assert!(t.authorization.is_none());
+}
