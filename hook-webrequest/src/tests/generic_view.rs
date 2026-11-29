@@ -10,7 +10,8 @@
 use busbar_plugin_sdk::hook::{self, tag as htag, CandidateRec, CostTermRec};
 use busbar_plugin_sdk::records::{Reply, Writer as _};
 
-use crate::projection::{write, Op};
+use super::write;
+use crate::projection::Op;
 use crate::reply::{lower_rewrite, Rewrite};
 
 fn candidate(v: &mut Reply, index: u32, member: &str, tail: impl FnOnce(&mut Reply)) {

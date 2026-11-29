@@ -7,7 +7,8 @@
 use busbar_plugin_sdk::hook::{self, tag as htag, BudgetRec, CandidateRec};
 use busbar_plugin_sdk::records::{Reply, Writer as _};
 
-use crate::projection::{write, Op};
+use super::write;
+use crate::projection::Op;
 
 /// A view of one candidate over member group `g`, with one projection field.
 fn view(extra: impl FnOnce(&mut Reply)) -> Reply {

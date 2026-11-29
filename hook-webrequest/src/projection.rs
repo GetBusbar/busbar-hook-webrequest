@@ -17,10 +17,11 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
-use busbar_plugin_sdk::fail::{failed, Fail};
-use busbar_plugin_sdk::hook::{self, tag as htag, BudgetRec, CandidateRec, CostTermRec};
-use busbar_plugin_sdk::records::{tag, FactRec, FactTextRec, Full, Rec, RecErr, Records};
 use busbar_plugin_sdk::secure::{SecureVec, Tail};
+use busbar_plugin_sdk::typed::hook::{
+    stage, text, BudgetPart, Candidate as Cand, Item, Malformed, Part, Point, Signal, View as Lent,
+};
+use busbar_plugin_sdk::typed::{failed, Fail, Full};
 
 use crate::json::{self, array, Obj};
 use crate::ALIAS;
@@ -38,11 +39,11 @@ pub(crate) enum Op {
 
 impl Op {
     /// The op of a decision point, `None` for a point this hook does not serve.
-    pub(crate) fn of(point: u32) -> Option<Op> {
+    pub(crate) fn of(point: Point) -> Option<Op> {
         match point {
-            hook::POINT_ROUTE => Some(Op::Decide),
-            hook::POINT_REWRITE => Some(Op::Transform),
-            hook::POINT_NOTIFY => Some(Op::Notify),
+            Point::ROUTE => Some(Op::Decide),
+            Point::REWRITE => Some(Op::Transform),
+            Point::NOTIFY => Some(Op::Notify),
             _ => None,
         }
     }
@@ -57,15 +58,21 @@ impl Op {
     }
 }
 
-/// One term of a candidate's cost recipe: its record and its class.
+/// One term of a candidate's cost recipe: its class, its price (`None` when unpriced) and its units.
 struct Cost<'a> {
-    rec: CostTermRec,
     class: &'a str,
+    price_per_unit: Option<f64>,
+    expected_units: f64,
 }
 
-/// One routing candidate: its record and its nested parts.
+/// One routing candidate: its signals and its nested parts.
 struct Candidate<'a> {
-    rec: CandidateRec,
+    index: u32,
+    latency_ms: Option<u64>,
+    budget_remaining: Option<i64>,
+    rate_headroom_ppm: Option<u32>,
+    weight: u32,
+    available_concurrency: u32,
     member: &'a str,
     provider: &'a str,
     tier: Option<&'a str>,
@@ -75,9 +82,11 @@ struct Candidate<'a> {
     costs: Vec<Cost<'a>>,
 }
 
-/// One budget bucket: its record and its nested texts.
+/// One budget bucket: its signals and its nested texts.
 struct Bucket<'a> {
-    rec: BudgetRec,
+    remaining_micros: i64,
+    spend_micros_at_current_rate: Option<i64>,
+    window_start_s: u64,
     id: &'a str,
     period: &'a str,
     group: Option<&'a str>,
@@ -110,23 +119,23 @@ struct View<'a> {
     buckets: Vec<Bucket<'a>>,
 }
 
-/// Why a view cannot be projected: a record that does not read, or a key stated twice (two values for one JSON
+/// Why a view cannot be projected: an item that does not read, or a key stated twice (two values for one JSON
 /// member would let the target and core read different requests).
 enum Bad {
-    Rec(RecErr),
+    Item(Malformed),
     Twice(&'static str),
 }
 
-impl From<RecErr> for Bad {
-    fn from(e: RecErr) -> Self {
-        Bad::Rec(e)
+impl From<Malformed> for Bad {
+    fn from(e: Malformed) -> Self {
+        Bad::Item(e)
     }
 }
 
 impl From<Bad> for Fail {
     fn from(bad: Bad) -> Self {
         match bad {
-            Bad::Rec(e) => Fail::from(e),
+            Bad::Item(e) => Fail::from(e),
             Bad::Twice(what) => Fail::failed_because(
                 failed::F_PROTOCOL,
                 format!("{ALIAS}: the view states one {what} key twice"),
@@ -147,87 +156,82 @@ fn once<'a>(
     }
 }
 
-/// A pair-shape record whose value is text.
-fn text_pair<'a>(rec: &Rec<'a>) -> Result<(&'a str, &'a str), RecErr> {
-    let (key, value) = rec.pair()?;
-    Ok((key, core::str::from_utf8(value).map_err(|_| RecErr::Utf8)?))
-}
-
 impl<'a> View<'a> {
-    /// Read `bytes`, the view core built. A record this reader does not know is skipped (a signal key of
-    /// another consumer, a part the grant withheld); a malformed record is the view's fault, in a tap too.
-    fn read(bytes: &'a [u8], tap: bool) -> Result<Self, Bad> {
-        let mut view = View {
+    /// Read `view`, the one core built. An item this reader does not know is skipped (a signal key of another
+    /// consumer, a part the grant withheld); a malformed item is the view's fault, in a tap too.
+    fn read(view: Lent<'a>, tap: bool) -> Result<Self, Bad> {
+        let mut read = View {
             tap,
-            projected_input_len: bytes.len(),
+            projected_input_len: view.len(),
             ..View::default()
         };
-        for rec in Records::new(bytes) {
-            let rec = rec?;
-            match rec.tag {
-                tag::FACT => view.fact(rec.pod::<FactRec>()?),
-                tag::FACT_TEXT => {
-                    let (head, text) = rec.pod_tail::<FactTextRec>()?;
-                    let text = core::str::from_utf8(text).map_err(|_| RecErr::Utf8)?;
-                    view.fact_text(head.key, text);
+        for item in view.items() {
+            match item? {
+                Item::Fact(signal, value) => read.fact(signal, value),
+                Item::Text(signal, value) => read.fact_text(signal, value),
+                Item::Field(key, value) => {
+                    once(&mut read.fields, (key, text(value)?), "projection field")?
                 }
-                htag::P_FIELD => once(&mut view.fields, text_pair(&rec)?, "projection field")?,
-                htag::CONTENT => view.content = Some(rec.body),
-                htag::CANDIDATE => {
-                    let candidate = candidate(&rec, tap)?;
+                Item::Content(body) => read.content = Some(body),
+                Item::Candidate(cand) => {
+                    let candidate = candidate(&cand, tap)?;
                     if tap {
-                        view.projected_input_len -= rec.body.len();
+                        read.projected_input_len -= cand.size();
                     } else {
-                        view.candidates.push(candidate);
+                        read.candidates.push(candidate);
                     }
                 }
-                htag::BUDGET => {
-                    let bucket = bucket(&rec)?;
+                Item::Budget(budget) => {
+                    let bucket = bucket(&budget)?;
                     if tap {
-                        view.projected_input_len -= rec.body.len();
+                        read.projected_input_len -= budget.size();
                     } else {
-                        view.buckets.push(bucket);
+                        read.buckets.push(bucket);
                     }
                 }
-                _ => view.projected_input_len -= rec.body.len(),
+                Item::Other(len) => read.projected_input_len -= len,
             }
         }
-        Ok(view)
+        Ok(read)
     }
 
-    fn fact(&mut self, f: FactRec) {
-        match f.key {
+    fn fact(&mut self, signal: Signal, value: u64) {
+        match signal {
             // The wire carries an i64 in the u64 a FACT holds.
-            hook::S_BUDGET_REMAINING_MICROS if !self.tap => {
-                self.budget_remaining = Some(f.value as i64);
+            Signal::BUDGET_REMAINING_MICROS if !self.tap => {
+                self.budget_remaining = Some(value as i64);
             }
-            hook::S_ATTEMPT => self.attempt = Some(f.value),
-            hook::S_STATUS => self.status = Some(f.value),
-            hook::S_REMAINING_CANDIDATES => self.remaining_candidates = Some(f.value),
-            hook::S_STAGE => self.stage = Some(f.value),
+            Signal::ATTEMPT => self.attempt = Some(value),
+            Signal::STATUS => self.status = Some(value),
+            Signal::REMAINING_CANDIDATES => self.remaining_candidates = Some(value),
+            Signal::STAGE => self.stage = Some(value),
             _ => {}
         }
     }
 
-    fn fact_text(&mut self, key: u32, text: &'a str) {
-        match key {
-            hook::S_GROUP => self.group = Some(text),
-            hook::S_CONTENT_TYPE => self.content_type = Some(text),
-            hook::S_USER_SUBJECT if !self.tap => self.user = Some(text),
-            hook::S_KEY_ID if !self.tap => self.key_id = Some(text),
-            hook::S_KEY_NAME if !self.tap => self.key_name = Some(text),
-            hook::S_STAGE_MEMBER => self.stage_member = Some(text),
-            hook::S_OUTCOME => self.outcome = Some(text),
-            hook::S_PREVIOUS_FAILURE => self.previous_failure = Some(text),
+    fn fact_text(&mut self, signal: Signal, text: &'a str) {
+        match signal {
+            Signal::GROUP => self.group = Some(text),
+            Signal::CONTENT_TYPE => self.content_type = Some(text),
+            Signal::USER_SUBJECT if !self.tap => self.user = Some(text),
+            Signal::KEY_ID if !self.tap => self.key_id = Some(text),
+            Signal::KEY_NAME if !self.tap => self.key_name = Some(text),
+            Signal::STAGE_MEMBER => self.stage_member = Some(text),
+            Signal::OUTCOME => self.outcome = Some(text),
+            Signal::PREVIOUS_FAILURE => self.previous_failure = Some(text),
             _ => {}
         }
     }
 }
 
-fn candidate<'a>(rec: &Rec<'a>, tap: bool) -> Result<Candidate<'a>, Bad> {
-    let (head, parts) = rec.pod_tail::<CandidateRec>()?;
+fn candidate<'a>(cand: &Cand<'a>, tap: bool) -> Result<Candidate<'a>, Bad> {
     let mut c = Candidate {
-        rec: head,
+        index: cand.index(),
+        latency_ms: cand.latency_ms(),
+        budget_remaining: cand.budget_remaining(),
+        rate_headroom_ppm: cand.rate_headroom_ppm(),
+        weight: cand.weight(),
+        available_concurrency: cand.available_concurrency(),
         member: "",
         provider: "",
         tier: None,
@@ -235,47 +239,49 @@ fn candidate<'a>(rec: &Rec<'a>, tap: bool) -> Result<Candidate<'a>, Bad> {
         labels: BTreeMap::new(),
         costs: Vec::new(),
     };
-    for part in Records::new(parts) {
-        let part = part?;
-        match part.tag {
-            htag::C_MEMBER => c.member = part.text()?,
-            htag::C_PROVIDER => c.provider = part.text()?,
-            htag::C_TIER => c.tier = Some(part.text()?),
-            htag::C_TAG => {
-                let tag = part.text()?;
+    for part in cand.parts() {
+        match part? {
+            Part::Member(member) => c.member = member,
+            Part::Provider(provider) => c.provider = provider,
+            Part::Tier(tier) => c.tier = Some(tier),
+            Part::Tag(tag) => {
                 if !tap {
                     c.tags.push(tag);
                 }
             }
-            htag::C_TAG_PAIR => once(&mut c.labels, text_pair(&part)?, "candidate label")?,
-            htag::C_COST_TERM => {
-                let (rec, class) = part.pod_tail::<CostTermRec>()?;
-                let class = core::str::from_utf8(class).map_err(|_| RecErr::Utf8)?;
+            Part::Label(key, value) => once(&mut c.labels, (key, value), "candidate label")?,
+            Part::Cost(cost) => {
                 if !tap {
-                    c.costs.push(Cost { rec, class });
+                    c.costs.push(Cost {
+                        class: cost.class,
+                        price_per_unit: cost.price_per_unit,
+                        expected_units: cost.expected_units,
+                    });
                 }
             }
-            _ => {}
+            Part::Other => {}
         }
     }
     Ok(c)
 }
 
-fn bucket<'a>(rec: &Rec<'a>) -> Result<Bucket<'a>, RecErr> {
-    let (head, tail) = rec.pod_tail::<BudgetRec>()?;
+fn bucket<'a>(
+    budget: &busbar_plugin_sdk::typed::hook::Budget<'a>,
+) -> Result<Bucket<'a>, Malformed> {
     let mut b = Bucket {
-        rec: head,
+        remaining_micros: budget.remaining_micros(),
+        spend_micros_at_current_rate: budget.spend_micros_at_current_rate(),
+        window_start_s: budget.window_start_s(),
         id: "",
         period: "",
         group: None,
     };
-    for part in Records::new(tail) {
-        let part = part?;
-        match part.tag {
-            htag::B_ID => b.id = part.text()?,
-            htag::B_PERIOD => b.period = part.text()?,
-            htag::B_GROUP => b.group = Some(part.text()?),
-            _ => {}
+    for part in budget.parts() {
+        match part? {
+            BudgetPart::Id(id) => b.id = id,
+            BudgetPart::Period(period) => b.period = period,
+            BudgetPart::Group(group) => b.group = Some(group),
+            BudgetPart::Other => {}
         }
     }
     Ok(b)
@@ -296,8 +302,8 @@ fn is_json_content(content: &[u8]) -> bool {
 ///
 /// # Errors
 /// The view is malformed or states one key twice (core's fault).
-pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<SecureVec, Fail> {
-    let view = View::read(bytes, op == Op::Notify)?;
+pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<SecureVec, Fail> {
+    let view = View::read(view, op == Op::Notify)?;
     // A content document that is JSON travels as JSON; any other content travels as base64 text. The hook
     // never reads it: it is the plane's document, of the plane's declared type.
     let json_content = view.content.filter(|content| is_json_content(content));
@@ -349,42 +355,37 @@ fn pairs_json(out: &mut SecureVec, pairs: &BTreeMap<&str, &str>) -> Result<(), F
 fn cost_json(out: &mut SecureVec, c: &Cost<'_>) -> Result<(), Full> {
     let mut o = Obj::open(out)?;
     o.str("class", c.class)?;
-    o.float("expected_units", c.rec.expected_units)?;
+    o.float("expected_units", c.expected_units)?;
     // An unpriced term has no price (never zero): `null`.
-    if c.rec.flags & hook::COST_UNPRICED != 0 {
-        o.with("price_per_unit", |out| {
+    match c.price_per_unit {
+        None => o.with("price_per_unit", |out| {
             out.write_all(b"null").map_err(|_| Full)
-        })?;
-    } else {
-        o.float("price_per_unit", c.rec.price_per_unit)?;
+        })?,
+        Some(price) => o.float("price_per_unit", price)?,
     }
     o.close()
 }
 
 fn candidate_json(out: &mut SecureVec, c: &Candidate<'_>) -> Result<(), Full> {
-    let r = &c.rec;
     let mut o = Obj::open(out)?;
-    o.uint("available_concurrency", u64::from(r.available_concurrency))?;
-    if r.flags & hook::C_HAS_BUDGET != 0 {
-        o.int("budget_remaining", r.budget_remaining_micros)?;
+    o.uint("available_concurrency", u64::from(c.available_concurrency))?;
+    if let Some(remaining) = c.budget_remaining {
+        o.int("budget_remaining", remaining)?;
     }
     if !c.costs.is_empty() {
         o.with("cost", |out| array(out, &c.costs, cost_json))?;
     }
-    o.uint("idx", u64::from(r.index))?;
+    o.uint("idx", u64::from(c.index))?;
     if !c.labels.is_empty() {
         o.with("labels", |out| pairs_json(out, &c.labels))?;
     }
-    if r.flags & hook::C_HAS_LATENCY != 0 {
-        o.float("latency_ms", r.latency_ms as f64)?;
+    if let Some(latency) = c.latency_ms {
+        o.float("latency_ms", latency as f64)?;
     }
     o.str("member", c.member)?;
     o.str("provider", c.provider)?;
-    if r.flags & hook::C_HAS_RATE_HEADROOM != 0 {
-        o.float(
-            "rate_headroom",
-            f64::from(r.rate_headroom_ppm) / 1_000_000.0,
-        )?;
+    if let Some(ppm) = c.rate_headroom_ppm {
+        o.float("rate_headroom", f64::from(ppm) / 1_000_000.0)?;
     }
     if !c.tags.is_empty() {
         o.with("tags", |out| {
@@ -394,7 +395,7 @@ fn candidate_json(out: &mut SecureVec, c: &Candidate<'_>) -> Result<(), Full> {
     if let Some(tier) = c.tier {
         o.str("tier", tier)?;
     }
-    o.uint("weight", u64::from(r.weight))?;
+    o.uint("weight", u64::from(c.weight))?;
     o.close()
 }
 
@@ -406,14 +407,12 @@ fn bucket_json(out: &mut SecureVec, b: &Bucket<'_>) -> Result<(), Full> {
         None => out.write_all(b"null").map_err(|_| Full),
     })?;
     o.str("budget_period", b.period)?;
-    o.int("remaining_micros", b.rec.remaining_micros)?;
-    let spend = if b.rec.flags & hook::B_HAS_SPEND != 0 {
-        b.rec.spend_micros_at_current_rate
-    } else {
-        0
-    };
-    o.int("spend_micros_at_current_rate", spend)?;
-    o.uint("window_start", b.rec.window_start_s)?;
+    o.int("remaining_micros", b.remaining_micros)?;
+    o.int(
+        "spend_micros_at_current_rate",
+        b.spend_micros_at_current_rate.unwrap_or(0),
+    )?;
+    o.uint("window_start", b.window_start_s)?;
     o.close()
 }
 
@@ -469,10 +468,10 @@ fn request_json(out: &mut SecureVec, v: &View<'_>, json_content: bool) -> Result
 /// The projection's word for an operator stage (`stage.at`), each named by its constant.
 fn stage_word(stage: u64) -> Option<&'static str> {
     match stage {
-        hook::STAGE_CANDIDATE => Some("candidate"),
-        hook::STAGE_ROUTING => Some("routing"),
-        hook::STAGE_RESPONSE => Some("response"),
-        hook::STAGE_OUTPUT => Some("output"),
+        stage::CANDIDATE => Some("candidate"),
+        stage::ROUTING => Some("routing"),
+        stage::RESPONSE => Some("response"),
+        stage::OUTPUT => Some("output"),
         _ => None,
     }
 }

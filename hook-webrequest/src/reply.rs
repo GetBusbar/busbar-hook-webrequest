@@ -11,12 +11,12 @@
 //! reject or restrict always takes precedence.
 
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::hook::{self, tag as htag, Verdict};
 use busbar_plugin_sdk::http1;
 use busbar_plugin_sdk::json::{
     self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
 };
-use busbar_plugin_sdk::records::{Full, Reply, Writer as _};
+use busbar_plugin_sdk::typed::hook::OpinionIo;
+use busbar_plugin_sdk::typed::Full;
 
 use crate::ALIAS;
 
@@ -281,67 +281,55 @@ pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> 
     }
 }
 
-fn head(verb: u32, reject_status: u32) -> Result<Reply, Full> {
-    let mut reply = Reply::new();
-    reply.put_pod(
-        htag::VERDICT,
-        &Verdict {
-            verb,
-            reject_status,
-        },
-    )?;
-    Ok(reply)
+/// The six opinions a hook can give, so the lowering can be driven without the SDK's sink (the production one is
+/// [`OpinionIo`]).
+pub(crate) trait Say {
+    fn abstain(&mut self) -> Result<(), Full>;
+    fn prefer(&mut self, order: &[u32]) -> Result<(), Full>;
+    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full>;
+    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full>;
+    fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full>;
+    fn rewrite(&mut self, body: &[u8]) -> Result<(), Full>;
 }
 
-/// The answer for no opinion: VERDICT abstain alone.
-pub(crate) fn abstain() -> Result<Reply, Full> {
-    head(hook::VERB_ABSTAIN, 0)
-}
-
-fn reject(status: Option<u16>, message: &str) -> Result<Reply, Full> {
-    let mut reply = head(hook::VERB_REJECT, u32::from(status.unwrap_or(0)))?;
-    reply.put_text(htag::MESSAGE, message)?;
-    Ok(reply)
-}
-
-/// The records a decision answers with: VERDICT, then ORDER | RESTRICT* | MESSAGE.
-pub(crate) fn decision_answer(decision: &Decision<'_>) -> Result<Reply, Full> {
-    match decision {
-        Decision::Abstain => abstain(),
-        Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => abstain(),
-        Decision::Prefer(order) => ordered(hook::VERB_PREFER, order),
-        Decision::Prioritize(set) => ordered(hook::VERB_PRIORITIZE, set),
-        Decision::Reject { status, message } => reject(*status, message),
-        Decision::Restrict(tags) => {
-            let mut reply = head(hook::VERB_RESTRICT, 0)?;
-            for tag in tags {
-                reply.put_text(htag::RESTRICT, tag)?;
-            }
-            Ok(reply)
-        }
+impl Say for OpinionIo {
+    fn abstain(&mut self) -> Result<(), Full> {
+        OpinionIo::abstain(self)
+    }
+    fn prefer(&mut self, order: &[u32]) -> Result<(), Full> {
+        OpinionIo::prefer(self, order.iter().copied())
+    }
+    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full> {
+        OpinionIo::prioritize(self, set.iter().copied())
+    }
+    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full> {
+        OpinionIo::restrict(self, tags.iter().copied())
+    }
+    fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full> {
+        OpinionIo::reject(self, status, message)
+    }
+    fn rewrite(&mut self, body: &[u8]) -> Result<(), Full> {
+        OpinionIo::rewrite(self, body)
     }
 }
 
-fn ordered(verb: u32, order: &[u32]) -> Result<Reply, Full> {
-    let mut reply = head(verb, 0)?;
-    reply.put_u32s(htag::ORDER, |words| {
-        for index in order {
-            words.push(*index)?;
-        }
-        Ok(())
-    })?;
-    Ok(reply)
+/// The opinion a decision gives: no opinion, an order, a set, a restriction or a refusal.
+pub(crate) fn decision_answer(out: &mut impl Say, decision: &Decision<'_>) -> Result<(), Full> {
+    match decision {
+        Decision::Abstain => out.abstain(),
+        Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => out.abstain(),
+        Decision::Prefer(order) => out.prefer(order),
+        Decision::Prioritize(set) => out.prioritize(set),
+        Decision::Reject { status, message } => out.reject(*status, message),
+        Decision::Restrict(tags) => out.restrict(tags),
+    }
 }
 
-/// The records a rewrite answers with: VERDICT, then REWRITE | MESSAGE.
-pub(crate) fn rewrite_answer(rewrite: &Rewrite<'_>) -> Result<Reply, Full> {
+/// The opinion a rewrite gives: no change, a replacement document or a refusal.
+pub(crate) fn rewrite_answer(out: &mut impl Say, rewrite: &Rewrite<'_>) -> Result<(), Full> {
     match rewrite {
-        Rewrite::Abstain => abstain(),
-        Rewrite::Reject { status, message } => reject(*status, message),
-        Rewrite::Replace(body) => {
-            let mut reply = head(hook::VERB_REWRITE, 0)?;
-            reply.put(htag::REWRITE, body)?;
-            Ok(reply)
-        }
+        Rewrite::Abstain => out.abstain(),
+        Rewrite::Reject { status, message } => out.reject(*status, message),
+        Rewrite::Replace(body) => out.rewrite(body),
     }
 }

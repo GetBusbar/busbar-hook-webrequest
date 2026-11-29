@@ -15,7 +15,7 @@
 //!   becomes core's `limits.timeout_ms` when `open` converts the bag);
 //! * `projection`, the generic hook view's records as the op envelope JSON, in the 1.5.5 spelling and member order;
 //! * `reply`, the status rule, the caps, and what the target's JSON means as a verdict;
-//! * `forwarder`, the `Hook` impl over them (`on_io`).
+//! * `forwarder`, the typed `Plugin` and `Hook` impls over them (`on_io`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -57,4 +57,4 @@ pub const ERRORS: &[u16] = &[
 
 // The hook kind, this type, and its former names: `module: webrequest` and the 1.5.5 name `busbar-webrequest`
 // find this plugin (IF §12.10 item 2).
-busbar_plugin_sdk::plugin!(Hook, Webrequest, former_names: "webrequest,busbar-webrequest");
+busbar_plugin_sdk::typed_plugin!(Hook, Webrequest, former_names: "webrequest,busbar-webrequest");

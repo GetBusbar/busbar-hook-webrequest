@@ -12,8 +12,8 @@
 use base64::Engine as _;
 use busbar_plugin_sdk::codec;
 use busbar_plugin_sdk::json::{self as sdk_json, JsonValueTrait as _, Value};
-use busbar_plugin_sdk::records::Full;
 use busbar_plugin_sdk::secure::{SecureString, SecureVec};
+use busbar_plugin_sdk::typed::Full;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::cell::Cell;
 use std::ops::Range;
