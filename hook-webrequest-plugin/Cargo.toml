@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-hook-webrequest-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:hook plugin cdylib: the webrequest forwarder (module: webrequest), packaged as a droppable busbar plugin. Drop the signed tarball into plugins/ and name it from a hook's module: webrequest."
+
+[lib]
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links (a cdylib-only package builds a trivial test harness and never
+# produces the library). The conformance suites admit the release cdylib `BUSBAR_PLUGIN_CDYLIB` names.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-hook-webrequest = { path = "../hook-webrequest" }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-hook-webrequest = { path = "../hook-webrequest", features = ["golden"] }
