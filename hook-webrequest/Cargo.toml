@@ -11,6 +11,11 @@ license.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# Test only (listed in `test-only-features`, so the image core admits never has it): the SDK's host side, which
+# the wire golden recorder in the plugin crate drives this image through.
+golden = ["busbar-plugin-sdk/host"]
+
 [lints]
 workspace = true
 

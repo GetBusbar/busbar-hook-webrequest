@@ -38,7 +38,7 @@ repository = "https://github.com/GetBusbar/busbar-hook-webrequest"
 # SDK-SAFE-TEST-HOST §10.6 check 4: the features that exist only for tests. None: `dropped-in` is the
 # shipped cdylib's door, and no member feature forwards to a contract, loader or facade test feature.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["busbar-hook-webrequest/golden"]
 
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field

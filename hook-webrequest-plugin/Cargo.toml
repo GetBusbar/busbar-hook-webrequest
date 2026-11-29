@@ -28,3 +28,7 @@ workspace = true
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-hook-webrequest = { path = "../hook-webrequest" }
 busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-hook-webrequest = { path = "../hook-webrequest", features = ["golden"] }
