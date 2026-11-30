@@ -9,6 +9,7 @@ use busbar_plugin_sdk::records::{Reply, Writer as _};
 
 use super::write;
 use crate::projection::Op;
+use busbar_plugin_sdk::typed::hook::Point;
 
 /// A view of one candidate over member group `g`, with one projection field.
 fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
@@ -261,11 +262,9 @@ fn an_unknown_record_is_skipped() {
 
 #[test]
 fn the_points_map_to_ops() {
-    assert_eq!(Op::of(hook::POINT_ROUTE), Some(Op::Decide));
-    assert_eq!(Op::of(hook::POINT_REWRITE), Some(Op::Transform));
-    assert_eq!(Op::of(hook::POINT_NOTIFY), Some(Op::Notify));
-    assert_eq!(Op::of(0), None);
-    assert_eq!(Op::of(4), None);
+    assert_eq!(Op::of(Point::ROUTE), Some(Op::Decide));
+    assert_eq!(Op::of(Point::REWRITE), Some(Op::Transform));
+    assert_eq!(Op::of(Point::NOTIFY), Some(Op::Notify));
 }
 
 /// The POST body remains guarded while FETCH borrows it, without changing the projection's bytes.

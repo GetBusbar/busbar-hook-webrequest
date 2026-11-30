@@ -14,7 +14,7 @@ use busbar_plugin_sdk::hook::{
     C_HAS_BUDGET, C_HAS_LATENCY, C_HAS_RATE_HEADROOM,
 };
 use busbar_plugin_sdk::need::{need_status, op};
-use busbar_plugin_sdk::records::tag::{FACT, FACT_TEXT};
+use busbar_plugin_sdk::records::tag::{FACT, FACT_TEXT, TEXT};
 use busbar_plugin_sdk::records::{Reply, Writer};
 
 const URL: &str = r#"{"url":"http://127.0.0.1:9/hook"}"#;
@@ -110,7 +110,7 @@ fn full(content: &[u8]) -> Reply {
     parts.put_text(tag::B_PERIOD, "month").unwrap();
     v.put_pod_tail(tag::BUDGET, &none, parts.as_bytes())
         .unwrap();
-    v.put(tag::TEXT, b"another consumer's record").unwrap();
+    v.put(TEXT, b"another consumer's record").unwrap();
     v
 }
 
