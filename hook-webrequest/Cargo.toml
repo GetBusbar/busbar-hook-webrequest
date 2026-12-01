@@ -11,23 +11,27 @@ license.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# Test only (listed in `test-only-features`, so the image core admits never has it): the SDK's host side, which
+# the wire golden recorder in the plugin crate drives this image through.
+golden = ["busbar-plugin-sdk/host"]
+
 [lints]
 workspace = true
 
 [dependencies]
-# The ONE busbar crate this plugin names: the MIN-3 plugin interface (kind trait, `plugin!`, records, Need steps).
-busbar-plugin-abi = { workspace = true }
-# The configuration and reply reader (AGREED 223: the JSON seam is sonic-rs; no serde_json in a plugin).
-sonic-rs = { workspace = true }
+# The ONE busbar crate this plugin names: the plugin sdk (kind trait, `plugin!`, records, Need steps), with its JSON reader,
+# the percent-decoder (`codec`) and the registered reason phrases (`http1`).
+busbar-plugin-sdk = { workspace = true, features = ["json", "codec", "http1"] }
 # The one URL grammar (WHATWG), the same crate reqwest parsed the operator's URL with in 1.5.5.
 url = { workspace = true }
-# Userinfo to a Basic credential: the percent-decoding and the base64 of RFC 7617.
-percent-encoding = { workspace = true }
+# The base64 of RFC 7617 Basic credentials, encoded straight into guarded storage (the sdk codec returns a String).
 base64 = { workspace = true }
+# The sdk json reader's visitor traits: the settings bag is read in one pass into guarded text.
+serde = { workspace = true }
 # JSON float text, as the 1.5.5 projection wrote it (serde_json's own float writer).
 ryu = { workspace = true }
 
 [dev-dependencies]
-busbar-plugin-test = { workspace = true }
-# Tests only: the status-code reason phrases the 1.5.5 error text used, which this plugin words itself.
+# Tests only: the `http` crate holds the sdk's reason phrases equal to what 1.5.5 printed.
 http = { workspace = true }

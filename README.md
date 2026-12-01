@@ -22,12 +22,12 @@ what the target's JSON means). The settings document is the plugin's own
 (`describe`, `check`, `open`); it is never POSTed.
 
 It implements the hook kind's `Hook` trait (`on_io`, via
-[`busbar-plugin-abi`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-abi)'s
+[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/-/tree/dev/crates/busbar-plugin-sdk)'s
 `plugin!`) and has both doors: built as a `cdylib` with the `dropped-in` feature it is a signed tarball
 busbar `dlopen`s in-process (never spawned as a separate process), and as
 an `rlib` a busbar build can link it — the same boundary
-either way. `hook-webrequest-plugin/tests/conformance.rs` runs the SDK's hook and migrate suites over the image and checks both images'
-kind ABI, layout, statement and declared needs.
+either way. `testing/conformance/cases.toml` runs the hook and migration conformance suites over the built image
+through the real loader, whose admission checks the kind ABI, layout and declared needs.
 
 
 - **Migration** off the retired socket/webhook hook transport: point
@@ -102,17 +102,16 @@ pins the version CI uses).
 
 ```sh
 cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in      # cdylib: target/release/libbusbar_hook_webrequest_plugin.{so,dylib}
-cargo test                 # unit tests and the linked/dropped-in conformance suites
+cargo test                 # unit tests (conformance is CI's job over the built image)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
 ### Dependencies
 
-The one busbar crate this plugin names is `busbar-plugin-abi` (plus
-`busbar-plugin-test`, dev-only, for the conformance suites and the test
-host) — a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
-pinned to a core revision in the workspace `Cargo.toml`. CI checks that
+The one busbar crate this plugin names is `busbar-plugin-sdk` (features `json`, `codec`, `http1`), with no
+busbar dev-dependency: a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
+pinned to a revision in the workspace `Cargo.toml`. CI checks that
 every manifest rev and the lockfile agree with that pin.
 
 ### Pack and sign
@@ -152,15 +151,13 @@ for the `hooks:` wiring (`kind: hook`, `settings: { url: ... }`).
 settings document, the credential rules and the 1.x `timeout_ms` conversion, `projection_tests.rs`
 and `generic_view.rs` the op envelope built from the hook view, `reply_tests.rs` the status rule,
 the caps and the reply's meaning as a verdict, and `forwarder_tests.rs` the FETCH headers and how a
-failed FETCH fails the hook) and the plugin crate's integration tests
-(`hook-webrequest-plugin/tests/`):
+failed FETCH fails the hook, and `docs/diagnostics.json` against the declared error numbers) and, in CI,
+`testing/conformance/cases.toml`, which `busbar-plugin-conformance` runs against the built release image:
 
-- `conformance.rs`: the SDK's hook suite and `migrate` suite over the image, with and without a
-  credential in the url, against a scripted `FakeNeeds` target;
-- `url_credential.rs`: a credential refusal stops `check` and `open` with R_CONFIG, echoes none of
-  the credential and sends nothing;
-- `errors.rs`: `docs/diagnostics.json` against the declared error numbers;
-- `abi_scan.rs`: no test-reachable file holds `unsafe` or a raw back door the safe test host replaces.
+- the hook suite, with and without a credential in the url, against a scripted FETCH target;
+- the migration cases (a 1.x `timeout_ms` becomes `limits.timeout_ms`, a current bag settles nothing);
+- the settings refusals, every credential refusal of PLUGIN-URL-CREDENTIAL included: each stops `check`
+  and `open` with R_CONFIG.
 
 ## Differences from 1.5.5
 
@@ -173,12 +170,16 @@ pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
   member group the request walks), `fields` (the plane's declared projection fields, text values,
   keys in byte order), `content_type` and the plane's content document as `content` (when it is
   JSON) or `content_base64` (otherwise), and `user`. Each candidate carries `member`, `provider`
-  (the providers-library entry), `tags`, `labels` (the member's key/value tags), `cost` (one
+  (the providers-library entry), `tags`, `labels` (the member's key/value attributes, e.g. each capacity it states as `capacity.<name>`), `cost` (one
   `{class, expected_units, price_per_unit}` per cost term, `null` for an unpriced term) and the live
   signals; `stage.member` names the attempt's member. The 1.5.5 members `model`, `pool`,
   `ingress_protocol`, `has_tools`, `message_count`, `total_chars`, `max_tokens`, `stream`,
   `messages`, `system`, `context_max` and `cost_per_mtok` are no longer invented by the hook: the
-  plane states what it projects. A view stating one field or label key twice fails the hook.
+  plane states what it projects. Core names only the kind-level fields (`ingress_protocol`,
+  `total_chars`, `stream`, and behind the grants `end_user` and `request_text_complete`); a count
+  of the plane's own parts is a field only that plane states. The models plane states
+  `message_count`, `system_chars`, `tool_count` and `max_tokens`; the tools, agents and decisions
+  planes state no turn count or system chars. A view stating one field or label key twice fails the hook.
 - **A rewrite is the plane's document, opaque.** `rewrite` is the replacement content document (any
   JSON object or array, passed on as the same JSON document; a 1.5.5 `{"messages": [..]}` document included) or
   `rewrite_base64` its bytes; the plane that declared the content type judges it. An empty

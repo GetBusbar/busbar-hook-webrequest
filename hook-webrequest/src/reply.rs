@@ -10,18 +10,19 @@
 //! replacement content document, opaque to this hook, which core hands to the plane that declared its type. A
 //! reject or restrict always takes precedence.
 
-use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
-use busbar_plugin_abi::records::{Full, Reply, Writer as _};
-use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+use busbar_plugin_sdk::codec;
+use busbar_plugin_sdk::http1;
+use busbar_plugin_sdk::json::{
+    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
+};
+use busbar_plugin_sdk::typed::hook::OpinionIo;
+use busbar_plugin_sdk::typed::Full;
 
 use crate::ALIAS;
 
 /// Maximum reply body accepted from the target, in bytes: the reply is a small ranking or verdict object, so a
 /// body past this is a hostile or buggy target. The FETCH states it as its `max_body`.
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
-
-/// Maximum JSON nesting depth accepted in a reply (busbar's `MAX_JSON_DEPTH`, a security floor).
-pub(crate) const MAX_REPLY_DEPTH: usize = 128;
 
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
 const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
@@ -76,35 +77,6 @@ pub(crate) enum Rewrite<'a> {
     },
 }
 
-/// Whether `bytes` nest deeper than `max` (a scan, so a deeply nested body is refused BEFORE it is parsed).
-pub(crate) fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > max {
-                    return true;
-                }
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Whether `status` fits the three-digit HTTP status field (a syntax check, not a success predicate).
 fn is_status_code(status: u16) -> bool {
     (100..1000).contains(&status)
@@ -118,7 +90,7 @@ fn is_status_code(status: u16) -> bool {
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<sonic_rs::Value, Failure> {
+pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
         return Err(cap_exceeded().into());
@@ -126,14 +98,14 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<sonic_rs::Value, Fai
     if body.is_empty() {
         return Err(format!("{ALIAS}: empty reply (HTTP status {status})").into());
     }
-    if exceeds_max_depth(body, MAX_REPLY_DEPTH) {
+    if sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH) {
         return Err(format!(
             "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
             body.len()
         )
         .into());
     }
-    sonic_rs::from_slice(body)
+    sdk_json::parse_typed(body)
         .map_err(|_| format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len()).into())
 }
 
@@ -177,50 +149,7 @@ fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
 /// FETCH answer carries none).
 fn error_status(code: u16) -> String {
     let class = if code < 500 { "client" } else { "server" };
-    // The registered phrases, as the `http` crate words them (a test holds the two equal).
-    let phrase = match code {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        402 => "Payment Required",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        406 => "Not Acceptable",
-        407 => "Proxy Authentication Required",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        412 => "Precondition Failed",
-        413 => "Payload Too Large",
-        414 => "URI Too Long",
-        415 => "Unsupported Media Type",
-        416 => "Range Not Satisfiable",
-        417 => "Expectation Failed",
-        418 => "I'm a teapot",
-        421 => "Misdirected Request",
-        422 => "Unprocessable Entity",
-        423 => "Locked",
-        424 => "Failed Dependency",
-        425 => "Too Early",
-        426 => "Upgrade Required",
-        428 => "Precondition Required",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        451 => "Unavailable For Legal Reasons",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        505 => "HTTP Version Not Supported",
-        506 => "Variant Also Negotiates",
-        507 => "Insufficient Storage",
-        508 => "Loop Detected",
-        510 => "Not Extended",
-        511 => "Network Authentication Required",
-        _ => "<unknown status code>",
-    };
+    let phrase = http1::reason_phrase(code).unwrap_or("<unknown status code>");
     format!("{ALIAS}: target returned an error status: HTTP status {class} error ({code} {phrase})")
 }
 
@@ -230,7 +159,7 @@ pub(crate) fn cap_exceeded() -> String {
 }
 
 /// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).
-fn reject_of(r: &sonic_rs::Value) -> (Option<u16>, &str) {
+fn reject_of(r: &Value) -> (Option<u16>, &str) {
     let status = r
         .get("status")
         .and_then(|s| s.as_i64())
@@ -241,7 +170,7 @@ fn reject_of(r: &sonic_rs::Value) -> (Option<u16>, &str) {
 
 /// A present reply verb: anything but explicit false or null. Refusal verbs stay conservative: malformed details
 /// cannot turn an expressed refusal into permission.
-fn verb(v: Option<&sonic_rs::Value>) -> Option<&sonic_rs::Value> {
+fn verb(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
@@ -250,7 +179,7 @@ fn verb(v: Option<&sonic_rs::Value>) -> Option<&sonic_rs::Value> {
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision<'_>, &'static str> {
+pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
     if !reply.is_object() {
         return Err(INVALID_REPLY);
     }
@@ -296,7 +225,7 @@ pub(crate) fn lower_decision(reply: &sonic_rs::Value) -> Result<Decision<'_>, &'
 
 /// `Some(indices)` for an array of candidate indices, `None` for an absent or null member, an error for anything
 /// else.
-fn optional_indices(v: Option<&sonic_rs::Value>) -> Result<Option<Vec<u32>>, &'static str> {
+fn optional_indices(v: Option<&Value>) -> Result<Option<Vec<u32>>, &'static str> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -316,7 +245,7 @@ fn optional_indices(v: Option<&sonic_rs::Value>) -> Result<Option<Vec<u32>>, &'s
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite<'_>, &'static str> {
+pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> {
     if !reply.is_object() {
         return Err(INVALID_REPLY);
     }
@@ -339,82 +268,68 @@ pub(crate) fn lower_rewrite(reply: &sonic_rs::Value) -> Result<Rewrite<'_>, &'st
         }
         // The document is the plane's: this hook checks only that it is one (an object or an array) and
         // passes its bytes on; the plane that declared the content type judges it.
-        (Some(doc), None) if doc.is_object() || doc.is_array() => sonic_rs::to_vec(doc)
+        (Some(doc), None) if doc.is_object() || doc.is_array() => sdk_json::to_vec(doc)
             .map(Rewrite::Replace)
             .map_err(|_| INVALID_REWRITE),
         (None, Some(encoded)) => {
-            use base64::Engine as _;
             let text = encoded.as_str().ok_or(INVALID_REWRITE)?;
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map(Rewrite::Replace)
-                .map_err(|_| INVALID_REWRITE)
+            codec::base64_decode(text.as_bytes())
+                .map(|bytes| Rewrite::Replace(bytes.into_vec()))
+                .ok_or(INVALID_REWRITE)
         }
         _ => Err(INVALID_REWRITE),
     }
 }
 
-fn head(verb: u32, reject_status: u32) -> Result<Reply, Full> {
-    let mut reply = Reply::new();
-    reply.put_pod(
-        htag::VERDICT,
-        &Verdict {
-            verb,
-            reject_status,
-        },
-    )?;
-    Ok(reply)
+/// The six opinions a hook can give, so the lowering can be driven without the SDK's sink (the production one is
+/// [`OpinionIo`]).
+pub(crate) trait Say {
+    fn abstain(&mut self) -> Result<(), Full>;
+    fn prefer(&mut self, order: &[u32]) -> Result<(), Full>;
+    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full>;
+    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full>;
+    fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full>;
+    fn rewrite(&mut self, body: &[u8]) -> Result<(), Full>;
 }
 
-/// The answer for no opinion: VERDICT abstain alone.
-pub(crate) fn abstain() -> Result<Reply, Full> {
-    head(hook::VERB_ABSTAIN, 0)
-}
-
-fn reject(status: Option<u16>, message: &str) -> Result<Reply, Full> {
-    let mut reply = head(hook::VERB_REJECT, u32::from(status.unwrap_or(0)))?;
-    reply.put_text(htag::MESSAGE, message)?;
-    Ok(reply)
-}
-
-/// The records a decision answers with: VERDICT, then ORDER | RESTRICT* | MESSAGE.
-pub(crate) fn decision_answer(decision: &Decision<'_>) -> Result<Reply, Full> {
-    match decision {
-        Decision::Abstain => abstain(),
-        Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => abstain(),
-        Decision::Prefer(order) => ordered(hook::VERB_PREFER, order),
-        Decision::Prioritize(set) => ordered(hook::VERB_PRIORITIZE, set),
-        Decision::Reject { status, message } => reject(*status, message),
-        Decision::Restrict(tags) => {
-            let mut reply = head(hook::VERB_RESTRICT, 0)?;
-            for tag in tags {
-                reply.put_text(htag::RESTRICT, tag)?;
-            }
-            Ok(reply)
-        }
+impl Say for OpinionIo {
+    fn abstain(&mut self) -> Result<(), Full> {
+        OpinionIo::abstain(self)
+    }
+    fn prefer(&mut self, order: &[u32]) -> Result<(), Full> {
+        OpinionIo::prefer(self, order.iter().copied())
+    }
+    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full> {
+        OpinionIo::prioritize(self, set.iter().copied())
+    }
+    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full> {
+        OpinionIo::restrict(self, tags.iter().copied())
+    }
+    fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full> {
+        OpinionIo::reject(self, status, message)
+    }
+    fn rewrite(&mut self, body: &[u8]) -> Result<(), Full> {
+        OpinionIo::rewrite(self, body)
     }
 }
 
-fn ordered(verb: u32, order: &[u32]) -> Result<Reply, Full> {
-    let mut reply = head(verb, 0)?;
-    reply.put_u32s(htag::ORDER, |words| {
-        for index in order {
-            words.push(*index)?;
-        }
-        Ok(())
-    })?;
-    Ok(reply)
+/// The opinion a decision gives: no opinion, an order, a set, a restriction or a refusal.
+pub(crate) fn decision_answer(out: &mut impl Say, decision: &Decision<'_>) -> Result<(), Full> {
+    match decision {
+        Decision::Abstain => out.abstain(),
+        Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => out.abstain(),
+        Decision::Prefer(order) => out.prefer(order),
+        Decision::Prioritize(set) => out.prioritize(set),
+        Decision::Reject { status, message } => out.reject(*status, message),
+        Decision::Restrict(tags) => out.restrict(tags),
+    }
 }
 
-/// The records a rewrite answers with: VERDICT, then REWRITE | MESSAGE.
-pub(crate) fn rewrite_answer(rewrite: &Rewrite<'_>) -> Result<Reply, Full> {
+/// The opinion a rewrite gives: no change, a replacement document or a refusal.
+pub(crate) fn rewrite_answer(out: &mut impl Say, rewrite: &Rewrite<'_>) -> Result<(), Full> {
     match rewrite {
-        Rewrite::Abstain => abstain(),
-        Rewrite::Reject { status, message } => reject(*status, message),
-        Rewrite::Replace(body) => {
-            let mut reply = head(hook::VERB_REWRITE, 0)?;
-            reply.put(htag::REWRITE, body)?;
-            Ok(reply)
-        }
+        Rewrite::Abstain => out.abstain(),
+        Rewrite::Reject { status, message } => out.reject(*status, message),
+        Rewrite::Replace(body) => out.rewrite(body),
     }
 }

@@ -4,10 +4,12 @@
 //! The projection golden, held in this plugin: the generic view's records as JSON, byte for byte (keys in byte
 //! order with `op` last; an optional member present exactly when its record or presence bit is).
 
-use busbar_plugin_abi::hook::{self, tag as htag, BudgetRec, CandidateRec};
-use busbar_plugin_abi::records::{Reply, Writer as _};
+use busbar_plugin_sdk::hook::{self, tag as htag, BudgetRec, CandidateRec};
+use busbar_plugin_sdk::records::{Reply, Writer as _};
 
-use crate::projection::{write, Op};
+use super::write;
+use crate::projection::Op;
+use busbar_plugin_sdk::typed::hook::Point;
 
 /// A view of one candidate over member group `g`, with one projection field.
 fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
@@ -20,8 +22,6 @@ fn view(extra: impl FnOnce(&mut Reply)) -> Reply {
     let rec = CandidateRec {
         index: 0,
         flags: 0,
-        context_max: 0,
-        cost_per_mtok_micros: 0,
         latency_ms: 0,
         budget_remaining_micros: 0,
         error_rate_ppm: 0,
@@ -83,8 +83,6 @@ fn full_view() -> Reply {
         let rec = CandidateRec {
             index: 1,
             flags: hook::C_HAS_LATENCY | hook::C_HAS_BUDGET | hook::C_HAS_RATE_HEADROOM,
-            context_max: 0,
-            cost_per_mtok_micros: 0,
             latency_ms: 420,
             budget_remaining_micros: -5,
             error_rate_ppm: 0,
@@ -264,11 +262,9 @@ fn an_unknown_record_is_skipped() {
 
 #[test]
 fn the_points_map_to_ops() {
-    assert_eq!(Op::of(hook::POINT_ROUTE), Some(Op::Decide));
-    assert_eq!(Op::of(hook::POINT_REWRITE), Some(Op::Transform));
-    assert_eq!(Op::of(hook::POINT_NOTIFY), Some(Op::Notify));
-    assert_eq!(Op::of(0), None);
-    assert_eq!(Op::of(4), None);
+    assert_eq!(Op::of(Point::ROUTE), Some(Op::Decide));
+    assert_eq!(Op::of(Point::REWRITE), Some(Op::Transform));
+    assert_eq!(Op::of(Point::NOTIFY), Some(Op::Notify));
 }
 
 /// The POST body remains guarded while FETCH borrows it, without changing the projection's bytes.
@@ -278,7 +274,7 @@ fn projection_bytes_have_shared_sdk_custody() {
         v.put(htag::CONTENT, br#"{"x":["a\n",{"text":"b\""}]}"#)
             .unwrap();
     });
-    let body: busbar_plugin_abi::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
+    let body: busbar_plugin_sdk::secure::SecureVec = write(Op::Transform, v.as_bytes()).unwrap();
     let body = std::str::from_utf8(&body).unwrap();
     assert!(body.contains(r#""content":{"x":["a\n",{"text":"b\""}]}"#));
     assert!(body.ends_with(r#","op":"transform"}"#));
@@ -330,5 +326,5 @@ fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
     expected.push('"');
     assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
     // The reader this plugin uses writes a string the same way.
-    assert_eq!(expected, sonic_rs::to_string(&all).unwrap());
+    assert_eq!(expected, busbar_plugin_sdk::json::to_string(&all).unwrap());
 }

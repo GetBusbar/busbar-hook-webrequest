@@ -3,16 +3,16 @@
 
 //! The reply rules: the status rule, the caps, and what the target's JSON means as a verdict.
 
-use busbar_plugin_abi::hook::{self, tag as htag, Verdict};
-use busbar_plugin_abi::records::Records;
+use super::{said_decision, said_rewrite, Said};
+use busbar_plugin_sdk::json::{self as sdk_json, Value};
 
 use crate::reply::*;
 
-fn json(text: &str) -> sonic_rs::Value {
-    sonic_rs::from_str(text).unwrap()
+fn json(text: &str) -> Value {
+    sdk_json::parse_typed(text.as_bytes()).unwrap()
 }
 
-fn ok(body: &[u8]) -> Result<sonic_rs::Value, Failure> {
+fn ok(body: &[u8]) -> Result<Value, Failure> {
     interpret(200, body)
 }
 
@@ -95,8 +95,8 @@ fn the_body_cap_and_the_depth_guard_refuse_before_parsing() {
         .unwrap_err()
         .text
         .contains("max nesting depth"));
-    assert!(exceeds_max_depth(b"[[[1]]]", 2));
-    assert!(!exceeds_max_depth(br#"["[[[[", "]]]]"]"#, 2));
+    assert!(sdk_json::exceeds_max_depth(b"[[[1]]]", 2));
+    assert!(!sdk_json::exceeds_max_depth(br#"["[[[[", "]]]]"]"#, 2));
 }
 
 #[test]
@@ -167,10 +167,7 @@ fn rewrites_lower_to_an_opaque_document() {
     else {
         panic!("a document rewrite is a replacement");
     };
-    assert_eq!(
-        sonic_rs::from_slice::<sonic_rs::Value>(&bytes).unwrap(),
-        json(doc)
-    );
+    assert_eq!(sdk_json::parse_typed(&bytes).unwrap(), json(doc));
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":[1]}"#)),
         Ok(Rewrite::Replace(b"[1]".to_vec()))
@@ -195,90 +192,57 @@ fn rewrites_lower_to_an_opaque_document() {
     }
 }
 
-fn verdict_of(reply: &busbar_plugin_abi::records::Reply) -> Verdict {
-    Records::new(reply.as_bytes())
-        .map(|r| r.unwrap())
-        .find(|r| r.tag == htag::VERDICT)
-        .expect("a VERDICT record")
-        .pod::<Verdict>()
-        .unwrap()
-}
-
 #[test]
-fn both_order_verbs_preserve_boundary_indices_and_odd_word_counts() {
+fn both_order_verbs_preserve_boundary_indices() {
     for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
         for (decision, verb) in [
-            (Decision::Prefer(indices.clone()), hook::VERB_PREFER),
-            (Decision::Prioritize(indices.clone()), hook::VERB_PRIORITIZE),
+            (Decision::Prefer(indices.clone()), "prefer"),
+            (Decision::Prioritize(indices.clone()), "prioritize"),
         ] {
-            let out = decision_answer(&decision).unwrap();
-            let mut records = Records::new(out.as_bytes());
-            let head = records.next().unwrap().unwrap();
-            assert_eq!(head.tag, htag::VERDICT);
-            let verdict: Verdict = head.pod().unwrap();
-            assert_eq!((verdict.verb, verdict.reject_status), (verb, 0));
-            let order = records.next().unwrap().unwrap();
-            assert_eq!(order.tag, htag::ORDER);
-            let expected: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            assert_eq!(order.body, expected);
-            assert!(records.next().is_none());
-            assert_eq!(out.as_bytes().len() % 8, 0);
+            let said = said_decision(&decision);
+            assert_eq!((said.verb, said.order), (verb, indices.clone()));
         }
     }
 }
 
 #[test]
 fn answers_carry_the_verdict_and_its_data() {
-    let v = verdict_of(&abstain().unwrap());
-    assert_eq!((v.verb, v.reject_status), (hook::VERB_ABSTAIN, 0));
+    let mut said = Said::default();
+    said.abstain().unwrap();
+    assert_eq!(said.verb, "abstain");
 
-    let reply = decision_answer(&Decision::Prefer(vec![2, 0])).unwrap();
-    assert_eq!(verdict_of(&reply).verb, hook::VERB_PREFER);
-    let order = Records::new(reply.as_bytes())
-        .map(|r| r.unwrap())
-        .find(|r| r.tag == htag::ORDER)
-        .unwrap();
-    assert_eq!(order.body, [2, 0, 0, 0, 0, 0, 0, 0]);
+    let said = said_decision(&Decision::Prefer(vec![2, 0]));
+    assert_eq!((said.verb, said.order), ("prefer", vec![2, 0]));
 
     // An empty order is an abstain.
-    assert_eq!(
-        verdict_of(&decision_answer(&Decision::Prefer(vec![])).unwrap()).verb,
-        hook::VERB_ABSTAIN
-    );
+    assert_eq!(said_decision(&Decision::Prefer(vec![])).verb, "abstain");
 
-    let reply = decision_answer(&Decision::Reject {
+    let said = said_decision(&Decision::Reject {
         status: Some(429),
         message: "slow",
-    })
-    .unwrap();
-    let v = verdict_of(&reply);
-    assert_eq!((v.verb, v.reject_status), (hook::VERB_REJECT, 429));
-    let message = Records::new(reply.as_bytes())
-        .map(|r| r.unwrap())
-        .find(|r| r.tag == htag::MESSAGE)
-        .unwrap();
-    assert_eq!(message.text().unwrap(), "slow");
+    });
+    assert_eq!(
+        (said.verb, said.status, said.message.as_str()),
+        ("reject", Some(429), "slow")
+    );
 
-    let reply = decision_answer(&Decision::Restrict(vec!["a", "b"])).unwrap();
-    assert_eq!(verdict_of(&reply).verb, hook::VERB_RESTRICT);
-    let tags: Vec<_> = Records::new(reply.as_bytes())
-        .map(|r| r.unwrap())
-        .filter(|r| r.tag == htag::RESTRICT)
-        .map(|r| r.text().unwrap().to_owned())
-        .collect();
-    assert_eq!(tags, ["a", "b"]);
+    let said = said_decision(&Decision::Restrict(vec!["a", "b"]));
+    assert_eq!(
+        (said.verb, said.tags),
+        ("restrict", vec!["a".to_owned(), "b".to_owned()])
+    );
 
-    let reply = rewrite_answer(&Rewrite::Replace(b"{\"items\":[]}".to_vec())).unwrap();
-    assert_eq!(verdict_of(&reply).verb, hook::VERB_REWRITE);
-    assert!(Records::new(reply.as_bytes())
-        .map(|r| r.unwrap())
-        .any(|r| r.tag == htag::REWRITE));
+    let said = said_rewrite(&Rewrite::Replace(b"{\"items\":[]}".to_vec()));
+    assert_eq!(
+        (said.verb, said.body.as_slice()),
+        ("rewrite", &b"{\"items\":[]}"[..])
+    );
 }
 
 /// Only an error status is a backend status: a count of bytes in the failure's words is not one.
 #[test]
 fn only_an_error_status_states_a_backend_status() {
-    use busbar_plugin_abi::fail::fact::FACT_BACKEND_STATUS;
+    use busbar_plugin_sdk::fail::fact::FACT_BACKEND_STATUS;
     let fail =
         |status, body: &[u8]| crate::forwarder::reply_failed(interpret(status, body).unwrap_err());
     assert_eq!(
@@ -325,15 +289,15 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
     let past_cap = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_REPLY_BYTES - 7));
     assert_eq!(ok(past_cap.as_bytes()).unwrap_err().text, cap_exceeded());
     let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-    assert!(!exceeds_max_depth(
-        nest(MAX_REPLY_DEPTH).as_bytes(),
-        MAX_REPLY_DEPTH
+    assert!(!sdk_json::exceeds_max_depth(
+        nest(sdk_json::MAX_JSON_DEPTH).as_bytes(),
+        sdk_json::MAX_JSON_DEPTH
     ));
-    assert!(exceeds_max_depth(
-        nest(MAX_REPLY_DEPTH + 1).as_bytes(),
-        MAX_REPLY_DEPTH
+    assert!(sdk_json::exceeds_max_depth(
+        nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes(),
+        sdk_json::MAX_JSON_DEPTH
     ));
-    assert!(ok(nest(MAX_REPLY_DEPTH + 1).as_bytes())
+    assert!(ok(nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes())
         .unwrap_err()
         .text
         .contains("max nesting depth"));
@@ -342,8 +306,8 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
 /// Inside a string an escaped quote does not end it and an escaped backslash does not escape the closing quote.
 #[test]
 fn the_depth_scan_reads_string_escapes() {
-    assert!(!exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
-    assert!(exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
+    assert!(!sdk_json::exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
+    assert!(sdk_json::exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
 }
 
 /// `"abstain": null` is not stated, as every other optional member's null is.

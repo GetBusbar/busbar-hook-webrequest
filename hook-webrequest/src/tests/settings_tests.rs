@@ -23,7 +23,7 @@ fn a_current_bag_settles_nothing() {
     assert!(loaded.target.authorization.is_none());
 }
 
-/// A 1.x `timeout_ms` becomes `limits.timeout_ms`, and the canonical bag is the rest, in the operator's order.
+/// A 1.x `timeout_ms` becomes `limits.timeout_ms`, and the canonical bag is the rest, in key order.
 #[test]
 fn a_timeout_ms_becomes_a_core_limit_and_leaves_the_bag() {
     let loaded = load(br#"{"timeout_ms":250,"url":"http://127.0.0.1:9/x"}"#).unwrap();
@@ -139,7 +139,7 @@ fn the_debug_form_of_a_target_shows_nothing() {
 /// The URL and its Basic value stay in the SDK's guarded owner, including long UTF-8 credentials.
 #[test]
 fn target_bytes_have_shared_sdk_custody() {
-    fn guarded(_: &busbar_plugin_abi::secure::SecureVec) {}
+    fn guarded(_: &busbar_plugin_sdk::secure::SecureVec) {}
     let target = target("https://user:p%40ss@h.example/hook?x=1#frag").unwrap();
     guarded(&target.url);
     guarded(target.authorization.as_ref().unwrap());
@@ -244,4 +244,163 @@ fn a_raw_control_in_the_userinfo_is_refused_however_the_slashes_are_written() {
         );
     }
     assert!(target("https:///h.example/a\tb").is_ok());
+}
+
+/// The canonical bag lists the kept members in key order, whatever order the operator wrote them in.
+#[test]
+fn the_canonical_bag_lists_its_members_in_key_order() {
+    let loaded =
+        load(br#"{"zeta":1,"url":"https://h.example/","timeout_ms":5,"alpha":[2]}"#).unwrap();
+    let converted = loaded.converted.expect("an older bag is converted");
+    assert_eq!(
+        converted.config.as_slice(),
+        br#"{"alpha":[2],"url":"https://h.example/","zeta":1}"#
+    );
+}
+
+/// A key stated twice is refused, in any member.
+#[test]
+fn a_repeated_key_is_refused() {
+    for bag in [
+        r#"{"url":"https://h.example/","url":"https://h2.example/"}"#,
+        r#"{"url":"https://h.example/","timeout_ms":1,"timeout_ms":2}"#,
+        r#"{"url":"https://h.example/","extra":{"a":1,"a":2}}"#,
+    ] {
+        assert!(load(bag.as_bytes()).is_err(), "{bag}");
+    }
+}
+
+/// PLUGIN-URL-CREDENTIAL: a credential written in `settings.url` is sent exactly as configured or the settings
+/// are refused, and a refusal carries nothing of the credential.
+#[test]
+fn url_credential_refusals_name_no_part_of_the_credential() {
+    for url in [
+        "https://canary%3Auser:canarypw@canary.example/x",
+        "https://canary%FFuser:canarypw@canary.example/x",
+        "https://canaryuser:canarypw%FF@canary.example/x",
+        "https://canary/en@canary.example/x",
+        "https://canary%0Auser:canarypw@canary.example/x",
+        "https://canaryuser:canary%7Fpw@canary.example/x",
+    ] {
+        let Err(why) = target(url) else {
+            panic!("{url} was accepted");
+        };
+        assert!(why.starts_with("webrequest: settings.url "), "{url}: {why}");
+        assert!(!why.contains("canary"), "{url}: {why}");
+        let bag = format!(r#"{{"url":"{url}"}}"#);
+        assert!(!refused(&bag).contains("canary"), "{url}");
+    }
+}
+
+/// The bag is read in one pass: the url lands in guarded text (an escaped url included), and the document's own
+/// refusals (a repeated key at any depth, trailing bytes, nesting past the bound) come from that same pass.
+#[test]
+fn the_bag_is_read_once_and_the_url_is_held_guarded() {
+    fn guarded(_: &busbar_plugin_sdk::secure::SecureString) {}
+    let doc = crate::settings::read(br#"{"url":"https://u:p@h.example/x","zeta":1}"#).unwrap();
+    let url = doc.url().expect("the url is present");
+    guarded(url);
+    assert_eq!(url.as_str(), "https://u:p@h.example/x");
+    for bag in [
+        r#"{"url":"https://h.example/","extra":{"a":1,"a":2}}"#,
+        r#"{"url":"https://h.example/"} x"#,
+    ] {
+        assert!(crate::settings::read(bag.as_bytes()).is_err(), "{bag}");
+    }
+    let deep = format!(
+        r#"{{"url":"https://h.example/","x":{}1{}}}"#,
+        "[".repeat(300),
+        "]".repeat(300)
+    );
+    assert!(crate::settings::read(deep.as_bytes()).is_err());
+}
+
+/// The userinfo is cut out of the text before any URL parser sees it: `bare` is the url without it, and
+/// `userinfo` is where it stood in the text as written (a range, never a copy).
+#[test]
+fn the_userinfo_splitter_handles_every_form_of_the_authority() {
+    use crate::settings::split_userinfo;
+    // (as written, the url without userinfo, the userinfo as written or None)
+    let cases: [(&str, &str, Option<&str>); 12] = [
+        (
+            "https://u:p@h.example/x",
+            "https://h.example/x",
+            Some("u:p"),
+        ),
+        (
+            "https://us%40er:p%3Ass@h.example/",
+            "https://h.example/",
+            Some("us%40er:p%3Ass"),
+        ),
+        (
+            "https://u:p@ss@h.example/x",
+            "https://h.example/x",
+            Some("u:p@ss"),
+        ),
+        (
+            "https://u:p@h.example/a@b?c=d@e#f@g",
+            "https://h.example/a@b?c=d@e#f@g",
+            Some("u:p"),
+        ),
+        (
+            "https://u:p@[::1]:8080/x",
+            "https://[::1]:8080/x",
+            Some("u:p"),
+        ),
+        ("https://[::1]:8080/x", "https://[::1]:8080/x", None),
+        ("https://h.example/x", "https://h.example/x", None),
+        ("https://h.example/?a=b@c", "https://h.example/?a=b@c", None),
+        ("https://@h.example/", "https://h.example/", Some("")),
+        ("https://:@h.example/", "https://h.example/", Some(":")),
+        (
+            "https:\\\\u:p@h.example\\x",
+            "https:\\\\h.example\\x",
+            Some("u:p"),
+        ),
+        ("HTTPS://u@h.example", "HTTPS://h.example", Some("u")),
+    ];
+    for (raw, bare, userinfo) in cases {
+        let split = split_userinfo(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+        assert_eq!(split.bare.as_slice(), bare.as_bytes(), "{raw:?}");
+        assert_eq!(split.userinfo.map(|range| &raw[range]), userinfo, "{raw:?}");
+    }
+}
+
+/// The text handed to `url::Url` carries no userinfo, so the parser keeps no copy of a credential.
+#[test]
+fn the_url_the_parser_sees_carries_no_userinfo() {
+    use crate::settings::parsed;
+    for (raw, pass) in [
+        ("https://user:hunter2@h.example/hook", "hunter2"),
+        ("https://user:hun%40ter2@h.example/hook", "hun%40ter2"),
+        ("https://user:hun@ter2@h.example/hook", "hun@ter2"),
+        ("https://user:hunter2@[::1]:8443/hook", "hunter2"),
+    ] {
+        let p = parsed(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+        assert_eq!(p.url.username(), "", "{raw:?}");
+        assert_eq!(p.url.password(), None, "{raw:?}");
+        assert!(!p.url.as_str().contains(pass), "{raw:?}");
+        assert!(!p.url.as_str().contains("user"), "{raw:?}");
+        assert_eq!(
+            p.userinfo.map(|range| &raw[range]),
+            Some(&raw[raw.find("user").unwrap()..raw.rfind('@').unwrap()]),
+            "{raw:?}"
+        );
+    }
+}
+
+/// The credential reaches the header from the text as written: an '@' in the password and an IPv6 host.
+#[test]
+fn an_at_in_the_password_and_an_ipv6_host_keep_their_meaning() {
+    let t = target("https://u:p@ss@h.example/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://h.example/x");
+    // base64("u:p@ss")
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dTpwQHNz"[..]));
+    let t = target("https://u:p@[::1]:8080/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://[::1]:8080/x");
+    // base64("u:p")
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic dTpw"[..]));
+    let t = target("https://[::1]:8080/x").unwrap();
+    assert_eq!(t.url.as_slice(), b"https://[::1]:8080/x");
+    assert!(t.authorization.is_none());
 }

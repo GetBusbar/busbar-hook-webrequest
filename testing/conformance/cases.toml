@@ -1,0 +1,200 @@
+format = "busbar.conformance.cases/1"
+kind = "hook"
+
+# Former tests/abi_scan.rs: the engine R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+# The header's former_names (hook-webrequest/src/lib.rs: typed_plugin!(..., former_names: "webrequest,busbar-webrequest")):
+# the runner signs them into the manifest, and admission refuses a header that states other words.
+[image]
+former_names = ["webrequest", "busbar-webrequest"]
+
+[describe]
+name = "busbar-hook-webrequest"
+schema = true
+
+# Former tests/conformance.rs. The url is https: core no longer exempts loopback plaintext (BUSBAR-3160) and the
+# settings state no `insecure_transport`. The target answers every post (32 are scripted) with an abstain.
+[[hook]]
+name = "the hook suite passes"
+settings = '{"url":"https://hooks.example/hook"}'
+
+[hook.needs]
+fetch = [
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, headers = [["content-type", "application/json"]], body = "{}" },
+]
+
+# The url as a Basic credential: the header carries it, the FETCH url does not.
+[[hook]]
+name = "the hook suite passes with a credential in the url"
+settings = '{"url":"https://user:pw@hooks.example/hook"}'
+
+[hook.needs]
+fetch = [
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+  { method = "POST", url = "https://hooks.example/hook", status = 200, body = "{}" },
+]
+
+# A 1.x bag converts on open: `timeout_ms` leaves the bag and becomes `limits.timeout_ms` (core_cfg section 4), clamped.
+[[migrate]]
+name = "a 1.x timeout becomes a core limit"
+bag = '{"url":"https://hooks.example/hook","timeout_ms":250}'
+expect = { settled = { config = '{"url":"https://hooks.example/hook"}', core_cfg = [{ section = 4, name = "", value = '{"timeout_ms":250}' }] } }
+
+[[migrate]]
+name = "a 1.x timeout above the ceiling is clamped"
+bag = '{"url":"https://hooks.example/hook","timeout_ms":60000}'
+expect = { settled = { config = '{"url":"https://hooks.example/hook"}', core_cfg = [{ section = 4, name = "", value = '{"timeout_ms":5000}' }] } }
+
+# A current bag is canonical already: nothing is written back.
+[[migrate]]
+name = "a current bag settles nothing"
+bag = '{"url":"https://hooks.example/hook"}'
+expect = { settled = {} }
+
+# A bag without a usable url is refused, as 1.5.5 refused it.
+[[migrate]]
+name = "a bag without a url is refused"
+bag = '{"timeout_ms":250}'
+expect = { refused = "R_CONFIG" }
+
+# Former tests/url_credential.rs, check and open sides (the no-credential-in-text assertion is a unit
+# test in hook-webrequest/src/tests/settings_tests.rs).
+
+[[open]]
+name = "a credential refusal: https://canary%3Auser:canarypw@canary.example/x"
+settings = '{"url":"https://canary%3Auser:canarypw@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "a credential refusal: https://canary%FFuser:canarypw@canary.example/x"
+settings = '{"url":"https://canary%FFuser:canarypw@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "a credential refusal: https://canaryuser:canarypw%FF@canary.example/x"
+settings = '{"url":"https://canaryuser:canarypw%FF@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "a credential refusal: https://canary/en@canary.example/x"
+settings = '{"url":"https://canary/en@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "a credential refusal: https://canary%0Auser:canarypw@canary.example/x"
+settings = '{"url":"https://canary%0Auser:canarypw@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "a credential refusal: https://canaryuser:canary%7Fpw@canary.example/x"
+settings = '{"url":"https://canaryuser:canary%7Fpw@canary.example/x"}'
+call = "both"
+expect = "config"
+code = "R_CONFIG"
+text = "webrequest: settings.url "
+observe = { seen = [], undeclared_errors = 0 }
+
+[[open]]
+name = "an https url opens"
+settings = { url = "https://hooks.example/hook" }
+expect = "ok"
+
+
+[[open]]
+name = "a bag without a usable url is refused"
+settings = { timeout_ms = 250 }
+expect = "config"
+code = "R_CONFIG"
+text = "settings.url is required"
+
+
+# The password of a url credential is held in wiped storage from the settings read to the close: no copy of it
+# (the parser's included) is left in process memory.
+[[open]]
+name = "a url password is wiped when the instance closes"
+settings = '{"url":"https://user:{canary}@hooks.example/hook"}'
+expect = "ok"
+observe = { wipe = true }
