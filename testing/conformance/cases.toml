@@ -5,6 +5,11 @@ kind = "hook"
 [source]
 dir = "../.."
 
+# The header's former_names (hook-webrequest/src/lib.rs: typed_plugin!(..., former_names: "webrequest,busbar-webrequest")):
+# the runner signs them into the manifest, and admission refuses a header that states other words.
+[image]
+former_names = ["webrequest", "busbar-webrequest"]
+
 [describe]
 name = "busbar-hook-webrequest"
 schema = true
