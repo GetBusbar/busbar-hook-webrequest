@@ -16,8 +16,8 @@
 //! * `projection`, the generic hook view's records as the op envelope JSON, in the 1.5.5 spelling and member order;
 //! * `reply`, the status rule, the caps, and what the target's JSON means as a verdict;
 //! * `forwarder`, the typed `Plugin` and `Hook` impls over them (`on_io`).
-
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 mod forwarder;
