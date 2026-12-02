@@ -31,9 +31,6 @@ mod tests;
 
 pub use forwarder::Webrequest;
 
-/// The package name a signed tarball of this plugin states (`manifest.name`).
-pub const NAME: &str = "busbar-hook-webrequest";
-
 /// The alias a hook reference names this plugin by (`module: webrequest`).
 pub const ALIAS: &str = "webrequest";
 
