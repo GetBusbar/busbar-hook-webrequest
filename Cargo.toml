@@ -40,6 +40,9 @@ repository = "https://github.com/GetBusbar/busbar-hook-webrequest"
 [workspace.metadata.busbar]
 test-only-features = ["busbar-hook-webrequest/golden"]
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
