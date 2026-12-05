@@ -96,8 +96,10 @@ fn decode(bytes: &[u8]) -> Said {
             }
             htag::ORDER => {
                 said.order = body
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
             }
             htag::RESTRICT => said.restrict.push(text()),
@@ -165,7 +167,7 @@ fn drive(point: u32, status: u64, body: &[u8]) -> Call1 {
     for _ in 0..16 {
         let Some(c) = chain.as_mut() else { break };
         if need.is_empty() {
-            need = answer.clone();
+            need.clone_from(&answer);
         }
         let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
         let mut done = false;
