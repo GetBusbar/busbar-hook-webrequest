@@ -73,7 +73,7 @@ through the real loader, whose admission checks the kind ABI, layout and declare
 - **Timeouts and caps**: core applies the instance's `limits.timeout_ms` to
   the FETCH. `decide`/`transform` state a 64 KiB `max_body`, so a larger
   reply fails. Decision replies are depth-guarded before parse (past 128
-  levels, `MAX_REPLY_DEPTH`, scanned by `reply::exceeds_max_depth`) — a
+  levels, `sdk_json::MAX_JSON_DEPTH`, scanned by `sdk_json::exceeds_max_depth`) — a
   hostile or buggy target cannot blow the stack or get an oversized reply
   relayed.
 - **Userinfo stripped** from every error string, so a `user:pass@`

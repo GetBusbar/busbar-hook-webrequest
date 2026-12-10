@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Unit tests of the plugin's own meaning: the settings and their `migrate`, the projection, the reply rules.
-//! The plugin itself is driven through the SDK's suites in `hook-webrequest-plugin/tests/conformance.rs`.
+//! The plugin itself is driven through the conformance suites in `testing/conformance/cases.toml` and the
+//! promise/wire tests in `hook-webrequest-plugin/tests/`.
 
 mod forwarder_tests;
 mod generic_view;
