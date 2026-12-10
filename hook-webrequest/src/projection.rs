@@ -176,7 +176,8 @@ impl<'a> View<'a> {
                 Item::Candidate(cand) => {
                     let candidate = candidate(&cand, tap)?;
                     if tap {
-                        read.projected_input_len -= cand.size();
+                        read.projected_input_len =
+                            read.projected_input_len.saturating_sub(cand.size());
                     } else {
                         read.candidates.push(candidate);
                     }
@@ -184,12 +185,15 @@ impl<'a> View<'a> {
                 Item::Budget(budget) => {
                     let bucket = bucket(&budget)?;
                     if tap {
-                        read.projected_input_len -= budget.size();
+                        read.projected_input_len =
+                            read.projected_input_len.saturating_sub(budget.size());
                     } else {
                         read.buckets.push(bucket);
                     }
                 }
-                Item::Other(len) => read.projected_input_len -= len,
+                Item::Other(len) => {
+                    read.projected_input_len = read.projected_input_len.saturating_sub(len);
+                }
             }
         }
         Ok(read)
@@ -311,7 +315,7 @@ pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<SecureVec, Fail> {
     let verbatim_len = json_content.map_or(0, <[u8]>::len);
     let room = view
         .projected_input_len
-        .saturating_add((view.projected_input_len - verbatim_len) / 3)
+        .saturating_add(view.projected_input_len.saturating_sub(verbatim_len) / 3)
         .saturating_add(1024);
     let mut out = SecureVec::with_capacity(room).map_err(|_| Full)?;
     let mut env = Obj::open(&mut out)?;

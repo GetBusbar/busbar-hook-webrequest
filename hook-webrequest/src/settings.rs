@@ -33,7 +33,7 @@ const KEYS: [&str; 2] = ["url", "timeout_ms"];
 pub(crate) struct Target {
     /// The URL the FETCH names, and `check` states as its endpoint.
     pub(crate) url: SecureVec,
-    /// `Basic base64(user:pass)`, present for a non-empty username or a present password.
+    /// `Basic base64(user:pass)`, present for a non-empty username or a non-empty password.
     pub(crate) authorization: Option<SecureVec>,
 }
 
