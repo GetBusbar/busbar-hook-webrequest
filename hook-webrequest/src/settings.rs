@@ -115,7 +115,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
         ));
     }
     let notes = Notes::default();
-    let mut de = sdk_json::Deserializer::from_slice(bytes);
+    let mut de = sdk_json::Deserializer::from_slice(bytes).use_rawnumber();
     let members = (&mut de)
         .deserialize_map(DocVisitor(&notes))
         .map_err(|e| invalid(e.into()))?;
@@ -210,8 +210,47 @@ impl<'de> Visitor<'de> for UrlSeed<'_> {
     }
 }
 
-/// Any other value, read as a typed field reads it (each number a `u64`, else an `i64`, else a finite `f64`), noting
-/// a repeated key in any object.
+/// The first key of a map under `use_rawnumber`: sonic-rs's own number token, or an object key.
+enum FirstKey {
+    Number,
+    Text(String),
+}
+
+struct FirstKeySeed;
+
+impl<'de> DeserializeSeed<'de> for FirstKeySeed {
+    type Value = FirstKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<FirstKey, D::Error> {
+        d.deserialize_string(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FirstKeySeed {
+    type Value = FirstKey;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string key")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<FirstKey, E> {
+        if sdk_json::is_number_token(v) {
+            Ok(FirstKey::Number)
+        } else {
+            Ok(FirstKey::Text(v.to_owned()))
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<FirstKey, E> {
+        Ok(FirstKey::Text(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<FirstKey, E> {
+        Ok(FirstKey::Text(v))
+    }
+}
+
+/// Any other value, preserving exact JSON numbers and noting a repeated key in any object.
 struct Node<'a>(&'a Notes);
 
 impl<'de> DeserializeSeed<'de> for Node<'_> {
@@ -268,11 +307,24 @@ impl<'de> Visitor<'de> for Node<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut members = sdk_json::Map::new();
         let mut seen = std::collections::BTreeSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+        let mut next = match map.next_key_seed(FirstKeySeed)? {
+            None => return Ok(members.into()),
+            Some(FirstKey::Number) => {
+                let lexeme = map.next_value::<&'de str>()?;
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("a number holds exactly one entry"));
+                }
+                return sdk_json::parse_value(lexeme.as_bytes()).map_err(de::Error::custom);
+            }
+            Some(FirstKey::Text(key)) => Some(key),
+        };
+        while let Some(key) = next {
+            let value = map.next_value_seed(Node(self.0))?;
+            members.insert(&key, value);
+            if !seen.insert(key) {
                 self.0.repeated.set(true);
             }
-            members.insert(&key, map.next_value_seed(Node(self.0))?);
+            next = map.next_key::<String>()?;
         }
         Ok(members.into())
     }
