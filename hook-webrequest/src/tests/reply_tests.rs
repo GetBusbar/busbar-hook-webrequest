@@ -302,6 +302,16 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
         .unwrap_err()
         .text
         .contains("max nesting depth"));
+    let unclosed_deep = "[".repeat(sdk_json::MAX_JSON_DEPTH + 1);
+    assert!(ok(unclosed_deep.as_bytes())
+        .unwrap_err()
+        .text
+        .contains("max nesting depth"));
+    let unclosed_shallow = "[".repeat(sdk_json::MAX_JSON_DEPTH);
+    assert!(ok(unclosed_shallow.as_bytes())
+        .unwrap_err()
+        .text
+        .contains("invalid JSON reply"));
 }
 
 /// Inside a string an escaped quote does not end it and an escaped backslash does not escape the closing quote.
