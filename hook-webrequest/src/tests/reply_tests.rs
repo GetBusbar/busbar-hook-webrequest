@@ -337,3 +337,63 @@ fn a_null_abstain_is_not_stated() {
         Ok(Rewrite::Abstain)
     );
 }
+
+/// An opaque rewrite preserves exact JSON numbers (above u64, high-precision decimals, `-0`, and
+/// numbers beyond f64) while typed decision/reject fields still apply their typed checks.
+#[test]
+fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate() {
+    let body = br#"{"rewrite":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}}"#;
+    let reply = ok(body).expect("exact JSON rewrite reply parses");
+    assert_eq!(
+        lower_rewrite(&reply),
+        Ok(Rewrite::Replace(
+            br#"{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
+                .to_vec()
+        ))
+    );
+
+    let array_body = br#"{"rewrite":[18446744073709551617,0.1000000000000000000001]}"#;
+    let array_reply = ok(array_body).expect("exact JSON array rewrite reply parses");
+    assert_eq!(
+        lower_rewrite(&array_reply),
+        Ok(Rewrite::Replace(
+            br#"[18446744073709551617,0.1000000000000000000001]"#.to_vec()
+        ))
+    );
+
+    let decision_reply = ok(br#"{"order":[2,0]}"#).unwrap();
+    assert_eq!(
+        lower_decision(&decision_reply),
+        Ok(Decision::Prefer(vec![2, 0]))
+    );
+    let reject_reply = ok(br#"{"reject":{"status":429,"message":"no"}}"#).unwrap();
+    assert_eq!(
+        lower_decision(&reject_reply),
+        Ok(Decision::Reject {
+            status: Some(429),
+            message: "no"
+        })
+    );
+    for bad_status in [
+        &br#"{"reject":{"status":429.0,"message":"no"}}"#[..],
+        br#"{"reject":{"status":-0,"message":"no"}}"#,
+        br#"{"reject":{"status":18446744073709551617,"message":"no"}}"#,
+    ] {
+        let reply = ok(bad_status).unwrap();
+        assert_eq!(
+            lower_decision(&reply),
+            Ok(Decision::Reject {
+                status: None,
+                message: "no"
+            })
+        );
+    }
+    for bad_order in [
+        &br#"{"order":[1.0]}"#[..],
+        br#"{"order":[-0]}"#,
+        br#"{"order":[18446744073709551617]}"#,
+    ] {
+        let reply = ok(bad_order).unwrap();
+        assert!(lower_decision(&reply).is_err());
+    }
+}

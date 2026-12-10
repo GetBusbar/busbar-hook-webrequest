@@ -98,7 +98,7 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     if body.is_empty() {
         return Err(format!("{ALIAS}: empty reply (HTTP status {status})").into());
     }
-    sdk_json::parse_typed(body).map_err(|_| {
+    sdk_json::parse_value(body).map_err(|_| {
         if sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH) {
             format!(
                 "{ALIAS}: reply exceeded max nesting depth ({} bytes)",

@@ -404,3 +404,39 @@ fn an_at_in_the_password_and_an_ipv6_host_keep_their_meaning() {
     assert_eq!(t.url.as_slice(), b"https://[::1]:8080/x");
     assert!(t.authorization.is_none());
 }
+
+/// Legacy `timeout_ms` migration preserves unknown settings as exact JSON without rounding
+/// high-precision decimals or integers above u64, while keeping `timeout_ms` strictly typed.
+#[test]
+fn legacy_timeout_migration_preserves_exact_unknown_json_values() {
+    let bag = br#"{"url":"https://h.example/","timeout_ms":250,"scale":0.1000000000000000000001,"extra":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":12345678901.1234567},"token":{"$sonic_rs::private::JsonNumber":"abc"}}"#;
+    let loaded = load(bag).expect("exact unknown values migrate cleanly");
+    let converted = loaded.converted.expect("timeout_ms triggers migration");
+    assert_eq!(
+        converted.config.as_slice(),
+        br#"{"extra":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":12345678901.1234567},"scale":0.1000000000000000000001,"token":{"$sonic_rs::private::JsonNumber":"abc"},"url":"https://h.example/"}"#
+    );
+    assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
+
+    let null_bag =
+        br#"{"url":"https://h.example/","timeout_ms":null,"precise":0.1000000000000000000001}"#;
+    let loaded = load(null_bag).expect("null timeout_ms migration preserves exact decimals");
+    let converted = loaded
+        .converted
+        .expect("null timeout_ms triggers migration");
+    assert_eq!(
+        converted.config.as_slice(),
+        br#"{"precise":0.1000000000000000000001,"url":"https://h.example/"}"#
+    );
+    assert!(converted.limits.is_none());
+
+    for bad_timeout in [
+        r#"{"url":"https://h.example/","timeout_ms":1.0}"#,
+        r#"{"url":"https://h.example/","timeout_ms":-0}"#,
+        r#"{"url":"https://h.example/","timeout_ms":18446744073709551616}"#,
+        r#"{"url":"https://h.example/","timeout_ms":1e400}"#,
+    ] {
+        let why = refused(bad_timeout);
+        assert!(why.starts_with("webrequest: "), "{bad_timeout}: {why}");
+    }
+}
