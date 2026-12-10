@@ -184,7 +184,7 @@ fn the_debug_form_of_a_converted_bag_shows_no_credential() {
 }
 
 /// PLUGIN-URL-CREDENTIAL (pm/triage/PLUGIN-URL-CREDENTIAL.md) characterisation, GREEN at the pinned revision: the
-/// refusals `target` (settings.rs:196-299) gives today, word for word, through `load` (what `check` and `open`
+/// refusals `target` (`settings.rs`) gives today, word for word, through `load` (what `check` and `open`
 /// both call). This is the fail-closed reading export-webhook, export-otlp and secret-vault are asked to adopt;
 /// none of these words carries the credential, the host or the path.
 #[test]

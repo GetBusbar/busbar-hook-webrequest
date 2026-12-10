@@ -297,6 +297,7 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
         nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes(),
         sdk_json::MAX_JSON_DEPTH
     ));
+    assert!(ok(nest(sdk_json::MAX_JSON_DEPTH).as_bytes()).is_ok());
     assert!(ok(nest(sdk_json::MAX_JSON_DEPTH + 1).as_bytes())
         .unwrap_err()
         .text
