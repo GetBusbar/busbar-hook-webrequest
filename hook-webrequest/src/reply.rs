@@ -10,10 +10,12 @@
 //! replacement content document, opaque to this hook, which core hands to the plane that declared its type. A
 //! reject or restrict always takes precedence.
 
+use std::collections::BTreeSet;
+
 use busbar_plugin_sdk::codec;
 use busbar_plugin_sdk::http1;
 use busbar_plugin_sdk::json::{
-    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
+    self as sdk_json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
 };
 use busbar_plugin_sdk::typed::hook::OpinionIo;
 use busbar_plugin_sdk::typed::Full;
@@ -29,6 +31,18 @@ const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain
 const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
 const INVALID_REWRITE: &str =
     "hook rewrite must be a JSON object or array, or rewrite_base64 a base64 string, not both";
+
+/// Top-level keys recognized across decision and rewrite replies. Any other key on a reply that
+/// expresses no active verdict fails the call instead of silently becoming an abstention.
+const KNOWN_REPLY_KEYS: &[&str] = &[
+    "reject",
+    "restrict",
+    "order",
+    "prioritize",
+    "abstain",
+    "rewrite",
+    "rewrite_base64",
+];
 
 /// Why a target's answer is no usable reply.
 #[derive(Debug)]
@@ -98,17 +112,57 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     if body.is_empty() {
         return Err(format!("{ALIAS}: empty reply (HTTP status {status})").into());
     }
-    sdk_json::parse_value(body).map_err(|_| {
+    let mut value: Value = sdk_json::parse(body).map_err(|_| {
         if sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH) {
             format!(
                 "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
                 body.len()
             )
-            .into()
         } else {
-            format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len()).into()
+            format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len())
         }
-    })
+    })?;
+    if has_duplicate_keys(&value) {
+        return Err(format!("{ALIAS}: invalid JSON reply: duplicate object key").into());
+    }
+    normalize_objects(&mut value);
+    Ok(value)
+}
+
+/// Whether any object in `value` states the same key more than once. Must run before
+/// [`normalize_objects`] collapses duplicate keys via `as_object_mut`.
+fn has_duplicate_keys(value: &Value) -> bool {
+    if let Some(items) = value.as_array() {
+        return items.iter().any(has_duplicate_keys);
+    }
+    let Some(members) = value.as_object() else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    for (key, member) in members.iter() {
+        if !seen.insert(key) || has_duplicate_keys(member) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize every object into key-sorted map form, matching `sdk_json::parse_value`.
+fn normalize_objects(value: &mut Value) {
+    if let Some(items) = value.as_array_mut() {
+        items.iter_mut().for_each(normalize_objects);
+        return;
+    }
+    let Some(members) = value.as_object_mut() else {
+        return;
+    };
+    members
+        .iter_mut()
+        .for_each(|(_, member)| normalize_objects(member));
+}
+
+fn all_known_reply_keys(members: &sdk_json::Map) -> bool {
+    members.iter().all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k))
 }
 
 /// Whether a `notify` was delivered: a 2xx or 3xx answer acknowledges delivery without following a redirect or
@@ -182,9 +236,9 @@ fn verb(v: Option<&Value>) -> Option<&Value> {
 /// # Errors
 /// The failure text.
 pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
-    if !reply.is_object() {
+    let Some(members) = reply.as_object() else {
         return Err(INVALID_REPLY);
-    }
+    };
     if let Some(r) = verb(reply.get("reject")) {
         let (status, message) = reject_of(r);
         return Ok(Decision::Reject { status, message });
@@ -209,10 +263,10 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
     let order = optional_indices(reply.get("order"))?;
     let prioritize = optional_indices(reply.get("prioritize"))?;
     let abstain = match reply.get("abstain").filter(|v| !v.is_null()) {
-        None => false,
-        Some(v) => v.as_bool().ok_or(INVALID_DECISION)?,
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or(INVALID_DECISION)?),
     };
-    if abstain {
+    if abstain == Some(true) {
         return Ok(Decision::Abstain);
     }
     if let Some(set) = prioritize {
@@ -222,7 +276,13 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
             Ok(Decision::Prioritize(set))
         };
     }
-    Ok(order.map_or(Decision::Abstain, Decision::Prefer))
+    if let Some(order) = order {
+        return Ok(Decision::Prefer(order));
+    }
+    if abstain == Some(false) || !all_known_reply_keys(members) {
+        return Err(INVALID_DECISION);
+    }
+    Ok(Decision::Abstain)
 }
 
 /// `Some(indices)` for an array of candidate indices, `None` for an absent or null member, an error for anything
@@ -248,9 +308,9 @@ fn optional_indices(v: Option<&Value>) -> Result<Option<Vec<u32>>, &'static str>
 /// # Errors
 /// The failure text.
 pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> {
-    if !reply.is_object() {
+    let Some(members) = reply.as_object() else {
         return Err(INVALID_REPLY);
-    }
+    };
     if let Some(r) = verb(reply.get("reject")) {
         let (status, message) = reject_of(r);
         return Ok(Rewrite::Reject { status, message });
@@ -260,10 +320,14 @@ pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> 
         verb(reply.get("rewrite_base64")),
     ) {
         (None, None) => {
-            if reply
-                .get("abstain")
-                .is_some_and(|v| !v.is_null() && !v.is_boolean())
-            {
+            let abstain = match reply.get("abstain").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or(INVALID_DECISION)?),
+            };
+            if abstain == Some(true) {
+                return Ok(Rewrite::Abstain);
+            }
+            if abstain == Some(false) || !all_known_reply_keys(members) {
                 return Err(INVALID_DECISION);
             }
             Ok(Rewrite::Abstain)

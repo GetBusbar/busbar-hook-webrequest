@@ -397,3 +397,56 @@ fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate
         assert!(lower_decision(&reply).is_err());
     }
 }
+
+/// Duplicate keys in a reply are refused before lowering so a trailing key cannot overwrite an
+/// expressed rejection or restriction into an abstention.
+#[test]
+fn duplicate_keys_in_reply_are_refused() {
+    for dup in [
+        &br#"{"reject":{"status":403,"message":"blocked"},"reject":false}"#[..],
+        br#"{"restrict":{"tags_any":["safe"]},"restrict":null}"#,
+        br#"{"reject":{"status":403,"status":200,"message":"blocked"}}"#,
+        br#"{"order":[0],"order":[]}"#,
+        br#"{"rewrite":{"a":1,"a":2}}"#,
+    ] {
+        let err = ok(dup).unwrap_err();
+        assert!(
+            err.text.contains("duplicate object key"),
+            "expected duplicate key refusal for {}, got {}",
+            String::from_utf8_lossy(dup),
+            err.text
+        );
+    }
+}
+
+/// Non-empty replies containing only unrecognized keys or `abstain: false` with no verdict fail
+/// instead of silently becoming an abstention; `{}` and `{"abstain":true}` remain abstentions.
+#[test]
+fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
+    assert_eq!(lower_decision(&json("{}")), Ok(Decision::Abstain));
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":true}"#)),
+        Ok(Decision::Abstain)
+    );
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":false,"order":[1,0]}"#)),
+        Ok(Decision::Prefer(vec![1, 0]))
+    );
+    for bad in [
+        r#"{"block":true}"#,
+        r#"{"deny":true,"reason":"pii"}"#,
+        r#"{"verdict":"reject"}"#,
+        r#"{"rejected":{"status":403}}"#,
+        r#"{"abstain":false}"#,
+        r#"{"abstain":false,"block":true}"#,
+    ] {
+        assert!(
+            lower_decision(&json(bad)).is_err(),
+            "decision should refuse {bad}"
+        );
+        assert!(
+            lower_rewrite(&json(bad)).is_err(),
+            "rewrite should refuse {bad}"
+        );
+    }
+}
