@@ -367,7 +367,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let target = target(url.as_str())?;
 
     let mut warnings = Vec::new();
-    unknown.sort_unstable();
+    unknown.sort();
     unknown.dedup();
     for key in unknown {
         warnings.push(Warning {

@@ -22,7 +22,7 @@ what the target's JSON means). The settings document is the plugin's own
 (`describe`, `check`, `open`); it is never POSTed.
 
 It implements the hook kind's `Hook` trait (`on_io`, via
-[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/-/tree/dev/crates/busbar-plugin-sdk)'s
+[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-sdk)'s
 `plugin!`) and has both doors: built as a `cdylib` with the `dropped-in` feature it is a signed tarball
 busbar `dlopen`s in-process (never spawned as a separate process), and as
 an `rlib` a busbar build can link it — the same boundary
