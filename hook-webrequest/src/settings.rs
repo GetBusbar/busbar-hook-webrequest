@@ -459,7 +459,7 @@ const fn removed(c: u8) -> bool {
 /// no authority comes back whole.
 ///
 /// # Errors
-/// Storage for the guarded copy could not be allocated.
+/// Storage for the guarded copy could not be allocated, or the authority carries userinfo without a host.
 pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
     let bytes = raw.as_bytes();
     let whole = |authority: Option<Range<usize>>| -> Result<Split, String> {
@@ -532,6 +532,11 @@ pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
     let Some(at) = bytes[start..end].iter().rposition(|c| *c == b'@') else {
         return whole(Some(authority));
     };
+    if bytes[start + at + 1..end].iter().all(|c| removed(*c)) {
+        return Err(format!(
+            "{ALIAS}: settings.url has credentials without a host"
+        ));
+    }
     let mut bare = SecureVec::with_capacity(bytes.len() - at - 1).map_err(|_| storage_refused())?;
     bare.extend(&bytes[..start])
         .map_err(|_| storage_refused())?;

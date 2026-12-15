@@ -366,6 +366,26 @@ fn the_userinfo_splitter_handles_every_form_of_the_authority() {
     }
 }
 
+#[test]
+fn userinfo_without_host_is_refused() {
+    use crate::settings::{parsed, split_userinfo};
+    for raw in [
+        "https://user:pass@/attacker.example/hook",
+        "https://user:pass@\t/attacker.example/hook",
+        "https://user:pass@\\attacker.example/hook",
+        "https://user:pass@",
+    ] {
+        assert!(
+            split_userinfo(raw).is_err(),
+            "split_userinfo must refuse hostless userinfo: {raw:?}"
+        );
+        assert!(
+            parsed(raw).is_err(),
+            "parsed must refuse hostless userinfo: {raw:?}"
+        );
+    }
+}
+
 /// The text handed to `url::Url` carries no userinfo, so the parser keeps no copy of a credential.
 #[test]
 fn the_url_the_parser_sees_carries_no_userinfo() {
