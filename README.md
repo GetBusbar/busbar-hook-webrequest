@@ -313,8 +313,11 @@ Unit tests:
 | `reply_tests.rs` | The status rule, the caps, and reply lowering. |
 | `forwarder_tests.rs` | The FETCH headers and the failure mapping. |
 
-The plugin crate's `tests/rc1_promises.rs` and `tests/wire_golden.rs` drive the built image through
-its real entries.
+The plugin crate's `tests/rc1_promises.rs` and `tests/wire_golden.rs` drive the linked image through
+its real entries. `tests/dropped_image.rs` reads the release cdylib that `BUSBAR_PLUGIN_CDYLIB`
+names (unset or missing fails) and checks that it exports `busbar_plugin` and carries the linked
+header's former names and stamp contract. The conformance runner below drives that cdylib through
+the real loader.
 
 [`testing/conformance/cases.toml`](testing/conformance/cases.toml) runs the conformance suites
 against the release image through the real loader, which also checks the kind ABI, layout and
