@@ -62,7 +62,7 @@ fn generic_view(content: &[u8]) -> Reply {
             .put_pod_tail(htag::C_COST_TERM, &priced, b"stuff")
             .unwrap();
         let unpriced = CostTermRec {
-            price_per_unit: f64::NAN,
+            price_per_unit: 1.25,
             expected_units: 1.0,
             flags: hook::COST_UNPRICED,
             _r: 0,
