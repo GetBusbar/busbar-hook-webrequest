@@ -1,218 +1,337 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-hook-webrequest
 
-A transparent HTTP forwarder that POSTs each decide/transform/notify op envelope to an operator-configured URL and returns the capped JSON reply (configure, status and describe are answered by the plugin itself): a busbar first-party kind:hook plugin (dlopen cdylib).
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Busbar](https://img.shields.io/badge/busbar-1.6.0-0A66C2)](https://getbusbar.com)
+[![Plugin kind](https://img.shields.io/badge/kind-hook-2ea043)](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
+
+A transparent HTTP forwarder for [Busbar](https://getbusbar.com). It POSTs each per-request hook op
+envelope (`decide`, `transform`, `notify`) to an operator-configured URL and turns the capped JSON
+reply into the hook's verdict. It is a first-party `kind: hook` plugin, canonical name
+`busbar-hook-webrequest`, config alias `webrequest` (former names `webrequest` and
+`busbar-webrequest` also resolve). It is **not linked into the default Busbar 1.6.0 binary**: it is
+installed as a signed plugin tarball.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
-| `hook` | `webrequest` | `busbar-hook-webrequest-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `hook` | `webrequest` | `busbar-hook-webrequest-plugin` | 1.6.0 | Apache-2.0 |
 
-<!-- fleet:header:end -->
+Use it to run untrusted or fast-changing hook logic remotely. The untrusted logic stays in your
+service, behind this signed, in-process forwarder, and core carries the exchange over the
+forwarder's single declared FETCH need.
 
-## What it is for
+## Installation and enabling (Busbar 1.6.0)
 
-[![Coverage](https://codecov.io/gh/GetBusbar/busbar-hook-webrequest/branch/dev/graph/badge.svg)](https://codecov.io/gh/GetBusbar/busbar-hook-webrequest)
+Put the signed `busbar-hook-webrequest-<version>-<target>.tar.gz` in Busbar's plugin directory and
+enable dynamic plugins:
 
-**v1.6.0.** The first-party, signed `kind: hook` plugin for
-[busbar](https://getbusbar.com): a transparent HTTP forwarder that POSTs
-each per-request hook op envelope (`decide` / `transform` / `notify`) to an
-operator-configured URL and turns the capped JSON reply into the hook's
-verdict (`hook-webrequest/src/reply.rs`: the status rule, the caps, and
-what the target's JSON means). The settings document is the plugin's own
-(`describe`, `check`, `open`); it is never POSTed.
-
-It implements the hook kind's `Hook` trait (`on_io`, via
-[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-sdk)'s
-`plugin!`) and has both doors: built as a `cdylib` with the `dropped-in` feature it is a signed tarball
-busbar `dlopen`s in-process (never spawned as a separate process), and as
-an `rlib` a busbar build can link it — the same boundary
-either way. `testing/conformance/cases.toml` runs the hook and migration conformance suites over the built image
-through the real loader, whose admission checks the kind ABI, layout and declared needs.
-
-
-- **Migration** off the retired socket/webhook hook transport: point
-  `settings.url` at the same service the 1.5.5 `route: webhook` setting named. The
-  exchange is the same (`{op, ...projection}` POST → a
-  `{order|abstain|reject|restrict|rewrite}` reply); the projection is now the generic
-  hook view (see "Differences from 1.5.5").
-- **Output screening.** A POST with `"op":"decide"` and `"stage":{"at":"output"}` asks the
-  operator service to screen the plane's output before delivery. Read the declared type from
-  `request.content_type` and the document from `request.content` (JSON) or
-  `request.content_base64` (base64-encoded bytes). Screen the whole document, including reasoning
-  text. Return `{"abstain":true}` to allow it or a rejection such as
-  `{"reject":{"status":403,"message":"Output refused"}}` if screening fails or the service
-  cannot screen the document. Core refuses other verdicts at this stage.
-- **Failures are failures.** A `decide` or `transform` whose forward fails (transport, timeout,
-  a non-2xx status (including a redirect or 600–999), an empty reply (a `204` included),
-  or an oversize, over-deep or not-JSON reply) FAILS the hook, so the hook binding's `on_error` applies. A reply
-  the target sends deliberately (`{}`, `{"abstain":true}`) is an abstain. A malformed verdict (a bad
-  `order`, `restrict` or `rewrite`) fails the hook the same way. A `notify` is fire-and-forget.
-- **Isolation** of untrusted hook logic: the untrusted brain runs
-  *remotely* behind this trusted, signed, `dlopen`'d forwarder. The
-  forwarder decides what is POSTed and where; core carries it over the
-  forwarder's one declared FETCH need.
-
-### The security stance
-
-- **The endpoint is core's to judge.** The plugin opens no socket, does no
-  TLS and enforces no timeout: `check` states the configured URL as the one
-  endpoint its FETCH need will use, under the loopback-allowed egress class,
-  and core judges it (scheme, loopback, private and metadata hosts, plaintext)
-  and resolves and pins a host name, so an answer that turns internal later
-  (DNS rebinding) is refused before anything is dialed. The plugin itself
-  refuses only what it can judge from the text: a URL that does not parse, a
-  scheme other than `http`/`https`, no host, an ambiguous `@` after the host,
-  and a credential Basic authorization cannot carry.
-- **Redirects are never followed.** The plugin has no HTTP client of its own.
-  For `decide` and `transform`, a 3xx reply fails with "redirect not
-  followed". A `notify` keeps the 1.5.5 fire-and-forget behavior: it is a
-  status-only FETCH, so a 2xx or 3xx acknowledges delivery without reading the
-  response body; any other final status logs a dropped notification. None of
-  these operations follows a redirect, so a target cannot redirect the plugin
-  to an internal host.
-- **Timeouts and caps**: core applies the instance's `limits.timeout_ms` to
-  the FETCH. `decide`/`transform` state a 64 KiB `max_body`, so a larger
-  reply fails. Decision replies are depth-guarded before parse (past 128
-  levels, `sdk_json::MAX_JSON_DEPTH`, scanned by `sdk_json::exceeds_max_depth`) — a
-  hostile or buggy target cannot blow the stack or get an oversized reply
-  relayed.
-- **Userinfo stripped** from every error string, so a `user:pass@`
-  embedded in the operator's URL never reaches a logged error.
-- **Grants are core-enforced, never plugin-driven**: this forwarder only
-  relays whatever `payload` busbar core chose to project. Its signed
-  manifest declares `needs` (the intent it must relay); core still sends
-  content only if the operator also grants it.
-
-See the doc comments at the top of [`hook-webrequest/src/lib.rs`](hook-webrequest/src/lib.rs) and
-[`hook-webrequest/src/settings.rs`](hook-webrequest/src/settings.rs) for the full design rationale.
-
-## Config
-
-| Setting | Required | Default | Notes |
-|---|---|---|---|
-| `url` | yes | — | The `http://` or `https://` URL each hook op envelope is POSTed to. A `user:pass@` in it becomes the Basic `authorization` header and leaves the URL; the fragment is never sent. Where it may point is core's egress policy (see above). |
-| `timeout_ms` | no | — | The 1.x per-op timeout. `open` moves it to core's `limits.timeout_ms`, clamped to `[1, 5000]` (`MAX_TIMEOUT_MS` in `hook-webrequest/src/settings.rs`, logged under 7154 when clamped), and settles the bag without it; `null` is dropped and sets no limit. Absent, the plugin sets no limit and core's own applies; the settings schema states 1.5.5's `5000` as its default, so a config form that fills defaults writes a 5000 ms limit. |
-
-Any other key is ignored, as 1.5.5 ignored it (so a 1.5.5 document still opens), and logged by name as a warning in the plugin's own log at `open`.
-
-## Build
-
-Needs a Rust toolchain ([rustup](https://rustup.rs); `rust-toolchain.toml`
-pins the version CI uses).
-
-```sh
-cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in      # cdylib: target/release/libbusbar_hook_webrequest_plugin.{so,dylib}
-cargo test                 # unit tests (conformance is CI's job over the built image)
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all -- --check
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
 ```
 
-### Dependencies
+Busbar verifies first-party signed tarballs when it loads them, with no extra trust configuration:
+the ECDSA P-256 root keys compiled into the binary verify the plugin's keys document, and the
+release signer that document authorizes verifies the release manifest that lists the plugin's
+SHA-256. A plugin that fails the chain is refused at load. `busbar --list-plugins` only inventories
+the manifests in the plugin directory; it does not verify signatures or prove admission. Check a
+config with `busbar --validate`. See
+[`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) for plugin
+directories and fetching, and
+[`docs/verify.md`](https://github.com/GetBusbar/busbar/blob/main/docs/verify.md) for verifying
+release signatures.
 
-The one busbar crate this plugin names is `busbar-plugin-sdk` (features `json`, `codec`, `http1`), with no
-busbar dev-dependency: a `git` dependency on [GetBusbar/busbar](https://github.com/GetBusbar/busbar)
-pinned to a revision in the workspace `Cargo.toml`. CI checks that
-every manifest rev and the lockfile agree with that pin.
+Busbar `dlopen`s the plugin in-process; it never runs as a separate process. The same logic crate
+(`busbar-hook-webrequest`) is also an `rlib` that a custom Busbar build can link, with the same
+boundary either way.
 
-### Pack and sign
+## Configuration
 
-Once built, the cdylib is packed and signed like any other busbar plugin
-— see
-[`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#signing-and-packaging)
-in busbar for the full reference (`busbar-plugin-pack` is built with
-`cargo build --release -p busbar-plugin-loader --features pack --bin busbar-plugin-pack`). In short:
+Declare a named instance under `hooks:` and attach it by bare name to a pool:
 
-```sh
-BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
-    --lib target/release/libbusbar_hook_webrequest_plugin.so \
-    --name busbar-hook-webrequest --alias webrequest --kind hook \
-    --version 1.6.0 --publisher busbar \
-    --license Apache-2.0 \
-    --needs-prompt rw --needs-user ro \
-    --out busbar-hook-webrequest-1.6.0-x86_64-linux.tar.gz
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+
+hooks:
+  remote-policy:
+    module: webrequest
+    settings:
+      url: https://policy.example.com/busbar/hook
+
+pools:
+  chat:
+    # `my-model` stands for a model already declared under `pools.models`. The models plane
+    # refuses an empty pool and any member that `pools.models` does not declare.
+    members: [my-model]
+    hooks: [remote-policy]
 ```
 
-`--needs-prompt` / `--needs-user` declare this plugin's grant intent in
-the signed manifest — set them to whatever the deployment's hook
-`prompt:`/`user:` grant requires; core enforces the actual projection, so
-the plugin can never receive more than it declares. For local
-development without a signing key, `busbar-plugin-pack pack
---allow-unsigned` produces a tarball busbar loads only under
-`plugins.trust.allow_unsigned: true`.
+The hook serves the route (`decide`), rewrite (`transform`) and notify (`notify`) points. Core
+applies the following, not the plugin:
 
-Drop the resulting tarball into busbar's configured `plugins.dir` and
-reference it as a hook module — see
-[`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md#hook-plugins-kind-hook)
-for the `hooks:` wiring (`kind: hook`, `settings: { url: ... }`).
+- the binding's `on_error` policy when a `decide` or `transform` fails;
+- the instance's `limits.timeout_ms` for the FETCH;
+- the `prompt:` / `user:` grants that decide which content and identity reach the envelope.
 
-## Tests
+`url` may be written as a secret reference. Core resolves it to a plain string before `check` and
+`open`.
 
-`cargo test` runs the pure unit tests (`hook-webrequest/src/tests/*`: `settings_tests.rs` the
-settings document, the credential rules and the 1.x `timeout_ms` conversion, `projection_tests.rs`
-and `generic_view.rs` the op envelope built from the hook view, `reply_tests.rs` the status rule,
-the caps and the reply's meaning as a verdict, and `forwarder_tests.rs` the FETCH headers and how a
-failed FETCH fails the hook, and `docs/diagnostics.json` against the declared error numbers) and, in CI,
-`testing/conformance/cases.toml`, which `busbar-plugin-conformance` runs against the built release image:
+### Settings
 
-- the hook suite, with and without a credential in the url, against a scripted FETCH target;
-- the migration cases (a 1.x `timeout_ms` becomes `limits.timeout_ms`, a current bag settles nothing);
-- the settings refusals, every credential refusal of PLUGIN-URL-CREDENTIAL included: each stops `check`
-  and `open` with R_CONFIG.
+| Key | Type | Required | Default | Constraints |
+|---|---|---|---|---|
+| `url` | string | yes | — | Must parse as an `http://` or `https://` URL with a host. Any `user:pass@` userinfo is removed from the URL and sent as a `Basic` `authorization` header. The fragment is never sent. See [URL and credential rules](#url-and-credential-rules). |
+| `timeout_ms` | unsigned integer that fits `u64`, or `null` | no | none (schema states `5000`) | Legacy key. `open` moves it to core's `limits.timeout_ms`, clamped to `[1, 5000]` (a clamp is logged under 7154), and removes it from the settled settings. A float (`1.0`), `-0` or a value past `u64` is refused. `null` is dropped and sets no limit. When absent, the plugin sets no limit and core's own applies. Because the settings schema states `5000` as the default, a config form that fills in defaults writes a 5000 ms limit. |
 
-## Differences from 1.5.5
+Other rules:
 
-Valid, well-formed settings and replies behave as in 1.5.5 except where an entry below says
-otherwise. The historical baseline here is `webrequest-hook` tag `v1.0.6`, whose `.busbar-ref`
-pins busbar 1.5.5; core 1.5.5 registers that external plugin in `plugins.yaml`.
+- The settings must be a JSON object. Stating a key twice, at any depth, is refused.
+- Any other key is ignored so that older documents still open. `open` logs each ignored key by
+  name as a warning.
+- Every refusal is raised at `check` and at `open` as `R_CONFIG` under error 7153. On a reload,
+  the previous instance keeps serving.
+- A settings document without `timeout_ms` is already canonical, so nothing is written back.
 
-- **The projection is the generic hook view.** The hook forwards the view's records as they are and
-  names no plane's request format. `request` carries `group` (the
-  member group the request walks), `fields` (the plane's declared projection fields, text values,
-  keys in byte order), `content_type` and the plane's content document as `content` (when it is
-  JSON) or `content_base64` (otherwise), and `user`. Each candidate carries `member`, `provider`
-  (the providers-library entry), `tags`, `labels` (the member's key/value attributes, e.g. each capacity it states as `capacity.<name>`), `cost` (one
-  `{class, expected_units, price_per_unit}` per cost term, `null` for an unpriced term) and the live
-  signals; `stage.member` names the attempt's member. The 1.5.5 members `model`, `pool`,
-  `ingress_protocol`, `has_tools`, `message_count`, `total_chars`, `max_tokens`, `stream`,
-  `messages`, `system`, `context_max` and `cost_per_mtok` are no longer invented by the hook: the
-  plane states what it projects. Core names only the kind-level fields (`ingress_protocol`,
-  `total_chars`, `stream`, and behind the grants `end_user` and `request_text_complete`); a count
-  of the plane's own parts is a field only that plane states. The models plane states
-  `message_count`, `system_chars`, `tool_count` and `max_tokens`; the tools, agents and decisions
-  planes state no turn count or system chars. A view stating one field or label key twice fails the hook.
-- **A rewrite is the plane's document, opaque.** `rewrite` is the replacement content document (any
-  JSON object or array, passed on as the same JSON document; a 1.5.5 `{"messages": [..]}` document included) or
-  `rewrite_base64` its bytes; the plane that declared the content type judges it. An empty
-  `messages` array is no longer read as an abstain: send `{}` or `{"abstain": true}`.
-- **Only 2xx replies carry decisions or rewrites.** The 1.5.5 client's treatment of 600–999 as
-  successful responses is no longer preserved. These statuses fail the hook so `on_error` applies.
-  A notify still acknowledges 2xx/3xx delivery without reading a reply; other final statuses log a
-  dropped notification.
-- **Invalid percent-decoded UTF-8 userinfo is refused at check and open.** The 1.5.5 client
-  silently omitted a non-UTF-8 username or replaced a non-UTF-8 password with an absent password.
-  The new refusal echoes no credential.
-  Valid UTF-8 credentials, including percent-encoded Unicode and password colons, are unchanged.
-- **A user name holding an encoded `:` is refused.** A `settings.url` such as
-  `https://us%3Aer:pw@host/` is refused at `check` and `open` (BUSBAR-7153), in words
-  that echo none of the userinfo. The 1.5.5 client sent it as `Basic base64(us:er:pw)`, which a
-  receiver reads as user `us` (RFC 7617: the first `:` ends the user-id), so the target saw the
-  wrong credential. Write a `:` meant for the password after the first `:`.
-- **A failed `decide` or `transform` is a failure.** A transport failure, timeout, error status,
-  redirect or invalid reply fails the hook, so the hook binding's `on_error` applies. The historical
-  `v1.0.6` forwarder answered `{}` for either operation instead. Later external-plugin source
-  introduced a fallible `decide_result`; the released tag itself did not expose that failure.
-- **A 3xx reply fails `decide` and `transform`** ("redirect not followed"). The 1.5.5 forwarder did
-  not follow it either but read the redirect's body as the reply; busbar 1.5.5's sidecar contract
-  already called any non-2xx status an error and required a reply to ride a 2xx. A `notify` still
-  counts a 3xx as delivered.
-- **`timeout_ms` is a core limit now.** `open` moves a 1.x `timeout_ms` to the instance's
-  `limits.timeout_ms` (clamped to `[1, 5000]` as 1.5.5 clamped it) and settles the bag without it;
-  `null` is dropped and sets no limit.
-- **A control character in the userinfo is refused.** A raw or percent-encoded tab, CR, LF or other
-  ASCII control character in the user or password of `settings.url` is refused at `check` and `open`
-  (RFC 7617), however the slashes after the scheme are written; the URL parser would otherwise drop
-  or send it and the target would see a different credential.
+### URL and credential rules
+
+The plugin judges only what it can read from the text of the URL. It refuses:
+
+- a URL that does not parse, uses a scheme other than `http`/`https`, or names no host;
+- userinfo without a host (`https://user:pw@/x`);
+- an ambiguous `@` after the host (`https://tok/en@hooks.example/x`), where a credential could be
+  dialed as a host. Write an `@` meant for the path as `%40`;
+- a user name that contains an encoded `:` (`%3A`). Basic authorization cannot carry it (RFC 7617:
+  the first `:` ends the user-id), so put a `:` meant for the password after the first `:`;
+- userinfo that is not valid UTF-8 after percent-decoding;
+- a raw or percent-encoded ASCII control character (tab, CR, LF, DEL, …) in the user or password.
+
+Refusal text echoes at most the scheme (`https://***`) and never the userinfo. Valid UTF-8
+credentials, including percent-encoded Unicode and colons in the password, are accepted.
+
+## Behavior
+
+### The exchange
+
+Each op is one `POST` to `url` with these headers:
+
+- `content-type: application/json`;
+- `accept: */*`;
+- `authorization: Basic …`, only when the URL carried a credential.
+
+The body is the op envelope: `{"candidates":[..],"context":{..},"request":{..},"stage"?:{..},"op":".."}`.
+Keys are in byte order, with `op` last.
+
+- **`request`**:
+  - `group`: the member group the request walks;
+  - `fields`: the plane's declared projection fields, as text values with keys in byte order;
+  - `content_type`;
+  - the plane's content document, as `content` when it is JSON and `content_base64` otherwise;
+  - `user`: `key_id`, `key_name` and `user`, when granted.
+- **`candidates[]`**:
+  - `idx`, `member` and `provider` (the providers-library entry), plus `tier` when present;
+  - `tags` and `labels` (the member's key/value attributes);
+  - `cost`: one `{class, expected_units, price_per_unit}` per cost term, with `price_per_unit: null`
+    for an unpriced term;
+  - live signals: `weight`, `available_concurrency`, `latency_ms`, `rate_headroom` and
+    `budget_remaining`.
+- **`context`**: `budget` buckets and `budget_remaining`.
+- **`stage`**:
+  - `at` is one of `candidate`, `routing`, `response` or `output`;
+  - `attempt_number`, `member`, `outcome`, `previous_failure`, `remaining_candidates` and `status`,
+    when present.
+- **`notify`** envelopes carry no candidates, no budget and no user.
+
+The hook forwards the view's records as they are and names no plane's request format. The plane
+states what it projects. A view that states one field or label key twice fails the hook.
+
+### Replies (`decide`)
+
+| Reply | Meaning |
+|---|---|
+| `{"reject": {"status": 403, "message": ".."}}` | Refuse the request. A `status` that is not an integer fitting `u16` is dropped. Takes precedence over everything else. |
+| `{"restrict": {"tags_any": ["..", ..]}}` | Narrow to candidates carrying any of the tags. Tags are trimmed and empty ones dropped. A missing `tags_any`, a non-string tag or one containing NUL is invalid. Takes precedence over `order`, `prioritize` and `abstain`. |
+| `{"order": [i, ..]}` | Prefer this order of candidate indices (`u32`). An empty order is an abstain. |
+| `{"prioritize": [i, ..]}` | Prefer an unordered set of candidate indices. An empty set is an abstain. |
+| `{}`, `{"abstain": true}` or `{"abstain": null}` | No opinion. |
+
+A `reject` or `restrict` whose value is `null` or `false` counts as absent, as does an `order`,
+`prioritize` or `abstain` whose value is `null`. An active `reject`, or a valid active `restrict`,
+is returned before `order`, `prioritize` and `abstain` are read, so those fields are not checked.
+Otherwise `order` and `prioritize` must each be absent, `null` or an array of `u32` indices, and
+`abstain` must be absent, `null` or a boolean, even when the reply also says `"abstain": true`.
+With well-formed fields, `"abstain": true` wins over `order` and `prioritize`; otherwise a reply
+whose `order` and `prioritize` are both arrays is invalid. `{"order":[0],"prioritize":null}` is a
+valid order.
+
+### Replies (`transform`)
+
+| Reply | Meaning |
+|---|---|
+| `{"reject": {..}}` | Refuse the request. Takes precedence. |
+| `{"rewrite": <object or array>}` | The replacement content document, passed on as the same JSON. |
+| `{"rewrite_base64": "<base64>"}` | The replacement document's bytes. |
+| `{}`, `{"abstain": true}` or `{"abstain": null}` | No change. |
+
+The rewrite is opaque to the hook; the plane that declared the content type judges it. A `reject`,
+`rewrite` or `rewrite_base64` whose value is `null` or `false` counts as absent, and an active
+rejection takes precedence over both rewrite fields. Otherwise the reply is invalid when both
+`rewrite` and `rewrite_base64` are active (neither `null` nor `false`), when `rewrite` is not an
+object or array, or when `rewrite_base64` is not a valid base64 string.
+`{"rewrite":{},"rewrite_base64":false}` is a valid rewrite.
+
+### Output screening
+
+A `decide` envelope with `"stage":{"at":"output"}` asks the service to screen the plane's output
+before delivery:
+
+1. Read the declared type from `request.content_type`.
+2. Read the document from `request.content` (JSON) or `request.content_base64` (other bytes).
+3. Screen the document, including reasoning text. A streamed answer arrives as successive bounded
+   windows (each led by the end of the previous one), and core releases each window once its gates
+   pass, so one envelope may hold only part of the output.
+4. Return `{"abstain":true}` to allow it. Return a rejection such as
+   `{"reject":{"status":403,"message":"Output refused"}}` if screening fails or the service cannot
+   screen the document.
+
+Core refuses other verdicts at this stage.
+
+### Failures are failures
+
+For `decide` and `transform`, any of the following fails the hook (`BUSBAR-…-7151`), and the
+binding's `on_error` applies:
+
+- **Transport:** a transport failure or a timeout.
+- **Status:** a status outside 2xx, including a 3xx ("redirect not followed") and any status
+  outside `100–999`.
+- **Body:** an empty body (a `204` included), a body over 65536 bytes, one nested past
+  `sdk_json::MAX_JSON_DEPTH`, invalid JSON, or a duplicate object key.
+- **Malformed verdict:** a non-object reply, or a malformed field that is read before a verdict
+  is reached (see the reply tables: a `reject` wins before any other field is read, a `restrict`
+  wins before `order`, `prioritize` and `abstain`, and `transform` ignores the decision fields). A
+  reply with no verdict fails when it says `"abstain": false` or holds an unrecognized top-level
+  key; one that says `"abstain": true` abstains without the unknown-key check.
+
+An error status is reported with the backend status fact. An abstain is only ever deliberate. It
+happens in three cases:
+
+- every verdict field read by the current operation is absent or counts as absent, with no
+  unrecognized key and no `"abstain": false`, for example `{}`, `{"abstain":null}`,
+  `{"reject":false}`, `{"order":null}` (`decide`), or `{"rewrite":false}` / `{"order":[0]}`
+  (`transform`, which recognizes `order` but ignores decision fields);
+- the reply says `"abstain": true` with no active `reject`, and no active `restrict` (`decide`,
+  which still validates `order` and `prioritize` first) or rewrite field (`transform`);
+- for `decide`, the reply gives an empty `order` or `prioritize`.
+
+`notify` is fire-and-forget. It is a status-only FETCH, so the response body is never read. A 2xx
+or 3xx counts as delivered. Any other final status, or a transport failure, logs a dropped
+notification (7152) and never delays or fails the request.
+
+### Diagnostics
+
+Error numbers are declared in [`docs/diagnostics.json`](docs/diagnostics.json):
+
+| Code | Meaning |
+|---|---|
+| `BUSBAR-busbar-hook-webrequest-7151` | A `decide`/`transform` could not get a usable reply. |
+| `BUSBAR-busbar-hook-webrequest-7152` | A `notify` was dropped. |
+| `BUSBAR-busbar-hook-webrequest-7153` | Settings refused at `check` or `open`. |
+| `BUSBAR-busbar-hook-webrequest-7154` | A legacy `timeout_ms` was clamped into `[1, 5000]`. |
+
+## Security
+
+- **Core judges the endpoint.** The plugin opens no socket, does no TLS and enforces no timeout.
+  `check` states `url` as the one endpoint of its FETCH need, under the loopback-allowed egress
+  class. Core then judges scheme, loopback, private and metadata hosts, and plaintext (its
+  `insecure_transport` rule). It also resolves and pins host names, so an answer that later turns
+  internal (DNS rebinding) is refused before anything is dialed.
+- **Redirects are never followed.** The plugin has no HTTP client of its own, and a target cannot
+  redirect it to an internal host.
+- **Bounded replies.** `decide`/`transform` FETCHes state a 64 KiB `max_body`. Replies are
+  depth-checked before parsing, so a hostile target cannot exhaust the stack or have an oversized
+  reply relayed.
+- **Credentials stay protected.**
+  - The URL and its Basic credential are held in storage that is wiped on drop, from the settings
+    read to instance close.
+  - The URL parser is only ever given the URL with the userinfo removed. The parser keeps its own
+    copy of that URL, which is not wiped but never holds the credential.
+  - Debug output never shows the target, and no error text echoes the userinfo.
+- **Grants are core-enforced.** The forwarder relays only what core chose to project. Its signed
+  manifest declares its needs, and core sends content only if the operator also grants it.
+- **Signed and verified.** First-party tarballs are verified at load through Busbar's chain: the
+  embedded ECDSA P-256 roots verify the keys document, and the release signer it authorizes
+  verifies the release manifest that binds the plugin's SHA-256. See [`docs/verify.md`](https://github.com/GetBusbar/busbar/blob/main/docs/verify.md) and
+  [`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
+- **No unsafe code.** Both crates are `#![forbid(unsafe_code)]`.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Migrating from the webhook hook transport
+
+Point `settings.url` at the service the earlier `route: webhook` setting named. The wire stays
+compatible: a `{op, ...projection}` POST and an `{order|abstain|reject|restrict|rewrite}` reply.
+`prioritize` and `rewrite_base64` are new reply forms. Earlier configs that write `url` as a secret reference keep working. Behavior changes:
+
+- **Projection.** The projection is the generic hook view. The hook no longer synthesizes
+  plane-specific members such as `model`, `messages`, `system`, `max_tokens`, `stream` or
+  `cost_per_mtok`; each plane states its own fields.
+- **Rewrites.** A rewrite is the plane's opaque document. An empty `messages` array is no longer
+  read as an abstain, so send `{}` or `{"abstain":true}`.
+- **Failures.** A failed `decide`/`transform` (transport, timeout, non-2xx status including 3xx and
+  600–999, or an invalid reply) fails the hook and `on_error` applies; it was previously answered
+  as `{}`.
+- **`timeout_ms`.** `timeout_ms` is now core's `limits.timeout_ms`, converted on `open`.
+- **Credentials.** Userinfo with an encoded `:` in the user name, invalid UTF-8, or control
+  characters is refused instead of being sent altered.
+
+See the [Busbar 1.6 migration guide](https://getbusbar.com/docs/migration-1-6/).
+
+## Building and testing
+
+`rust-toolchain.toml` pins the Rust toolchain. The only Busbar dependency is
+`busbar-plugin-sdk` (features `json`, `codec`, `http1`), a git dependency on
+Busbar's internal Git remote at the tag named in the workspace `Cargo.toml`. `Cargo.lock` records
+the resolved commit.
+
+```sh
+cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in   # cdylib exporting busbar_plugin
+cargo test
+```
+
+The plugin crate builds both a `cdylib` and an `rlib`, and the `dropped-in` feature alone gates the
+`busbar_plugin` export. A build that links the crate carries no symbol only while that feature stays
+off (the default). Package and sign the cdylib like any Busbar plugin (`--kind hook --alias
+webrequest`). See [`docs/plugins.md`](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md).
+
+Unit tests:
+
+| Test | Covers |
+|---|---|
+| `hook-webrequest/src/tests/settings_tests.rs` | The settings document, the credential rules, and the `timeout_ms` conversion. |
+| `projection_tests.rs`, `generic_view.rs` | The op envelope. |
+| `reply_tests.rs` | The status rule, the caps, and reply lowering. |
+| `forwarder_tests.rs` | The FETCH headers and the failure mapping. |
+
+The plugin crate's `tests/rc1_promises.rs` and `tests/wire_golden.rs` drive the built image through
+its real entries.
+
+[`testing/conformance/cases.toml`](testing/conformance/cases.toml) runs the conformance suites
+against the release image through the real loader, which also checks the kind ABI, layout and
+declared needs:
+
+- the hook suite, with and without a credential in the URL;
+- the migration cases (a legacy `timeout_ms` becomes `limits.timeout_ms`, clamped; a current
+  settings document settles nothing; a missing URL is refused);
+- the credential refusals for an encoded `:` in the user name, invalid UTF-8, an ambiguous `@` and
+  control characters (`R_CONFIG` at `check` and `open`); hostless userinfo is covered by the unit
+  tests;
+- a wipe check on a URL password at close.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
