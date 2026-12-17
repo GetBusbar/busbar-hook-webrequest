@@ -103,16 +103,33 @@ fn bad_settings_are_refused_in_words_that_start_with_the_alias() {
 /// A refusal echoes nothing of the url but its scheme: the url can carry a credential.
 #[test]
 fn a_refusal_never_echoes_the_url() {
-    for raw in [
-        "ftp://user:hunter2@h.example/",
-        "https://tok/en@hooks.example/x",
-        "admin:hunter2@h.example",
+    const NOT_HTTP: &str =
+        "webrequest: settings.url must be an http:// or https:// URL (got '***')";
+    const AMBIGUOUS: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got 'https://***'); write an '@' meant for the path as %40";
+    // A schemeless `admin:hunter2@h.example` parses with scheme `admin`, the credential's user name: masked too.
+    const AMBIGUOUS_MASKED: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '***'); write an '@' meant for the path as %40";
+    for (raw, words, secrets) in [
+        (
+            "ftp://user:hunter2@h.example/",
+            NOT_HTTP,
+            &["user", "hunter2", "h.example"][..],
+        ),
+        (
+            "https://tok/en@hooks.example/x",
+            AMBIGUOUS,
+            &["tok", "en@", "hooks.example"][..],
+        ),
+        (
+            "admin:hunter2@h.example",
+            AMBIGUOUS_MASKED,
+            &["admin", "hunter2", "h.example"][..],
+        ),
     ] {
         let why = target(raw).expect_err("refused");
-        assert!(
-            !why.contains("hunter2") && !why.contains("hooks.example"),
-            "{why}"
-        );
+        assert_eq!(why, words, "{raw}");
+        for secret in secrets {
+            assert!(!why.contains(secret), "{raw}: {secret}: {why}");
+        }
     }
 }
 

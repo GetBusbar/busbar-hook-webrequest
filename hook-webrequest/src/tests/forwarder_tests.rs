@@ -44,6 +44,8 @@ fn the_url_credential_is_sent_as_the_last_header() {
 fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     for (e, status, code) in [
         (NeedErr::Denied, Status::REFUSED, refused::R_DENIED),
+        (NeedErr::Absent, Status::REFUSED, refused::R_NOT_FOUND),
+        (NeedErr::Taken, Status::REFUSED, refused::R_CONFLICT),
         (NeedErr::Timeout, Status::FAILED, failed::F_TIMEOUT),
         (NeedErr::Unavailable, Status::FAILED, failed::F_UNAVAILABLE),
         (NeedErr::Limit, Status::FAILED, failed::F_LIMIT),

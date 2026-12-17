@@ -140,12 +140,21 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         lower_decision(&json(r#"{"reject":false,"restrict":null}"#)),
         Ok(Decision::Abstain)
     );
+    // With well-formed fields, an abstention wins over both order verbs.
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":true,"order":[0],"prioritize":[1]}"#)),
+        Ok(Decision::Abstain)
+    );
     for bad in [
         "[]",
         r#"{"order":"x"}"#,
         r#"{"order":[-1]}"#,
         r#"{"order":[0],"prioritize":[1]}"#,
         r#"{"abstain":1}"#,
+        // An abstention does not excuse a malformed order or prioritize field.
+        r#"{"abstain":true,"order":"x"}"#,
+        r#"{"abstain":true,"prioritize":[-1]}"#,
+        r#"{"abstain":true,"order":[0],"prioritize":"x"}"#,
         r#"{"restrict":{}}"#,
         r#"{"restrict":{"tags_any":[1]}}"#,
         "{\"restrict\":{\"tags_any\":[\"a\\u0000b\"]}}",
@@ -190,6 +199,22 @@ fn rewrites_lower_to_an_opaque_document() {
     ] {
         assert!(lower_rewrite(&json(bad)).is_err(), "{bad}");
     }
+    // A malformed transform reply is worded as a rewrite reply, never as a decision's order field.
+    for bad in [
+        r#"{"abstain":"yes"}"#,
+        r#"{"abstain":false}"#,
+        r#"{"mode":1}"#,
+    ] {
+        assert_eq!(
+            lower_rewrite(&json(bad)),
+            Err(INVALID_REWRITE_REPLY),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        lower_decision(&json(r#"{"abstain":"yes"}"#)),
+        Err(INVALID_DECISION)
+    );
 }
 
 #[test]
