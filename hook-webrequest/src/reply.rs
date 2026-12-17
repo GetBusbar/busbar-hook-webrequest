@@ -27,7 +27,12 @@ use crate::ALIAS;
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
-pub(crate) const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
+pub(crate) const INVALID_DECISION: &str =
+    "hook decision reply has invalid order, prioritize or abstain fields";
+pub(crate) const UNKNOWN_DECISION_FIELD: &str =
+    "hook decision reply has an unknown field and no verdict";
+pub(crate) const REWRITE_AT_OUTPUT: &str =
+    "hook decision reply at the output stage cannot rewrite the output";
 pub(crate) const INVALID_REWRITE_REPLY: &str =
     "hook rewrite reply has an invalid abstain field or an unknown field";
 const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
@@ -272,33 +277,55 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
         return if order.is_some() {
             Err(INVALID_DECISION)
         } else {
-            Ok(Decision::Prioritize(set))
+            Ok(Decision::Prioritize(indices(set)))
         };
     }
     if let Some(order) = order {
-        return Ok(Decision::Prefer(order));
+        return Ok(Decision::Prefer(indices(order)));
     }
-    if abstain == Some(false) || !all_known_reply_keys(members) {
+    if abstain == Some(false) {
         return Err(INVALID_DECISION);
+    }
+    if !all_known_reply_keys(members) {
+        return Err(UNKNOWN_DECISION_FIELD);
     }
     Ok(Decision::Abstain)
 }
 
-/// `Some(indices)` for an array of candidate indices, `None` for an absent or null member, an error for anything
-/// else.
-fn optional_indices(v: Option<&Value>) -> Result<Option<Vec<u32>>, &'static str> {
+/// Read a decision reply at the output stage. A rewrite cannot be relayed there, so unless a reject wins it
+/// fails the call instead of lowering to an abstain, which core would take as release.
+///
+/// # Errors
+/// The failure text.
+pub(crate) fn lower_output_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
+    let rewrites =
+        verb(reply.get("rewrite")).is_some() || verb(reply.get("rewrite_base64")).is_some();
+    if rewrites && verb(reply.get("reject")).is_none() {
+        return Err(REWRITE_AT_OUTPUT);
+    }
+    lower_decision(reply)
+}
+
+/// One candidate index: a non-negative integer that fits a `u32`.
+fn index(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|i| u32::try_from(i).ok())
+}
+
+/// `Some(array)` for an array of candidate indices, `None` for an absent or null member, an error for anything
+/// else. Checked in place, so only the verdict chosen is materialized ([`indices`]).
+fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'static str> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     v.as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok()))
-                .collect()
-        })
+        .filter(|items| items.iter().all(|i| index(i).is_some()))
         .map(Some)
         .ok_or(INVALID_DECISION)
+}
+
+/// The indices of an array [`optional_indices`] accepted.
+fn indices(items: &sdk_json::Array) -> Vec<u32> {
+    items.iter().filter_map(index).collect()
 }
 
 /// `Some(flag)` for a boolean `abstain` member, `None` for an absent or null one, `err` for anything else.

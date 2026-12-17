@@ -301,12 +301,20 @@ fn is_json_content(content: &[u8]) -> bool {
     }
 }
 
+/// A written op envelope.
+pub(crate) struct Envelope {
+    /// The JSON body the FETCH posts.
+    pub(crate) body: SecureVec,
+    /// The view is an output gate's (`stage.at` is `"output"`).
+    pub(crate) output: bool,
+}
+
 /// The op envelope for `op` over the view `bytes`: `{"candidates":[..],"context":{..},"request":{..},
 /// "stage"?:{..},"op":".."}`. A tap (`Op::Notify`) carries no candidates, no budget and no user.
 ///
 /// # Errors
 /// The view is malformed or states one key twice (core's fault).
-pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<SecureVec, Fail> {
+pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<Envelope, Fail> {
     let view = View::read(view, op == Op::Notify)?;
     // A content document that is JSON travels as JSON; any other content travels as base64 text. The hook
     // never reads it: it is the plane's document, of the plane's declared type.
@@ -344,7 +352,10 @@ pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<SecureVec, Fail> {
     // `op` goes last, after the sorted members.
     env.str("op", op.word())?;
     env.close()?;
-    Ok(out)
+    Ok(Envelope {
+        body: out,
+        output: view.stage == Some(stage::OUTPUT),
+    })
 }
 
 /// A key → text object, keys in byte order.
