@@ -19,7 +19,7 @@ use crate::reply::Say;
 
 /// `projection::write` over view bytes (core's lent view, in a test).
 pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<busbar_plugin_sdk::secure::SecureVec, Fail> {
-    projection::write(op, View::new(bytes))
+    projection::write(op, View::new(bytes)).map(|envelope| envelope.body)
 }
 
 /// The one opinion a test's sink recorded.

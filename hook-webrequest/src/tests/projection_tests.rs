@@ -195,6 +195,28 @@ fn a_stage_tap_writes_the_stage_object_and_only_then() {
     );
 }
 
+/// The envelope marks an output gate's view, and only that one, so its reply is lowered under the output rule.
+#[test]
+fn only_an_output_stage_view_is_marked_as_an_output_gate() {
+    use busbar_plugin_sdk::typed::hook::View;
+    let output = |v: &Reply| {
+        crate::projection::write(Op::Decide, View::new(v.as_bytes()))
+            .unwrap()
+            .output
+    };
+    assert!(!output(&view(|_| {})));
+    for stage in [
+        hook::STAGE_CANDIDATE,
+        hook::STAGE_ROUTING,
+        hook::STAGE_RESPONSE,
+        hook::STAGE_OUTPUT,
+        hook::STAGE_OUTPUT + 1,
+    ] {
+        let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
+        assert_eq!(output(&v), stage == hook::STAGE_OUTPUT, "{stage}");
+    }
+}
+
 /// The tap stages project their words. An unknown stage omits the stage member.
 #[test]
 fn each_stage_constant_projects_its_own_word_and_an_unknown_stage_projects_none() {

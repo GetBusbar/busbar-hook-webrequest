@@ -145,6 +145,18 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         lower_decision(&json(r#"{"abstain":true,"order":[0],"prioritize":[1]}"#)),
         Ok(Decision::Abstain)
     );
+    // A valid restrict wins before order, prioritize and abstain, which then go unchecked.
+    for text in [
+        r#"{"restrict":{"tags_any":["eu"]},"abstain":true}"#,
+        r#"{"restrict":{"tags_any":["eu"]},"order":[1,0]}"#,
+        r#"{"restrict":{"tags_any":["eu"]},"order":"x","prioritize":[-1]}"#,
+    ] {
+        assert_eq!(
+            lower_decision(&json(text)),
+            Ok(Decision::Restrict(vec!["eu"])),
+            "{text}"
+        );
+    }
     for bad in [
         "[]",
         r#"{"order":"x"}"#,
@@ -160,6 +172,99 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         "{\"restrict\":{\"tags_any\":[\"a\\u0000b\"]}}",
     ] {
         assert!(lower_decision(&json(bad)).is_err(), "{bad}");
+    }
+}
+
+/// A reject wins over every other verb at both ops, and malformed reject details are still a reject.
+#[test]
+fn a_reject_wins_over_every_verb_whatever_its_details() {
+    for text in [
+        r#"{"reject":{"status":451,"message":"m"},"rewrite":{"items":[]}}"#,
+        r#"{"reject":{"status":451,"message":"m"},"rewrite_base64":"AA=="}"#,
+        r#"{"reject":{"status":451,"message":"m"},"rewrite":3}"#,
+    ] {
+        assert_eq!(
+            lower_rewrite(&json(text)),
+            Ok(Rewrite::Reject {
+                status: Some(451),
+                message: "m"
+            }),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        lower_decision(&json(
+            r#"{"reject":{"status":451,"message":"m"},"restrict":{"tags_any":["eu"]}}"#
+        )),
+        Ok(Decision::Reject {
+            status: Some(451),
+            message: "m"
+        })
+    );
+    for text in [
+        r#"{"reject":true}"#,
+        r#"{"reject":"no"}"#,
+        r#"{"reject":[]}"#,
+        r#"{"reject":{"status":"403","message":7}}"#,
+    ] {
+        assert_eq!(
+            lower_decision(&json(text)),
+            Ok(Decision::Reject {
+                status: None,
+                message: ""
+            }),
+            "{text}"
+        );
+        assert_eq!(
+            lower_rewrite(&json(text)),
+            Ok(Rewrite::Reject {
+                status: None,
+                message: ""
+            }),
+            "{text}"
+        );
+    }
+}
+
+/// At the output stage a rewrite cannot be relayed: unless a reject wins it fails, never an abstain (which core
+/// would take as release). At other stages the routing-stage lowering (the golden's abstain) is unchanged.
+#[test]
+fn an_output_gate_rewrite_fails_instead_of_abstaining() {
+    for text in [
+        r#"{"rewrite":{"text":"[redacted]"}}"#,
+        r#"{"rewrite_base64":"AA=="}"#,
+        r#"{"abstain":true,"rewrite":[1]}"#,
+        r#"{"rewrite":3}"#,
+    ] {
+        assert_eq!(lower_decision(&json(text)), Ok(Decision::Abstain), "{text}");
+        assert_eq!(
+            lower_output_decision(&json(text)),
+            Err(REWRITE_AT_OUTPUT),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        lower_output_decision(&json(
+            r#"{"reject":{"status":403,"message":"Output refused"},"rewrite":{"a":1}}"#
+        )),
+        Ok(Decision::Reject {
+            status: Some(403),
+            message: "Output refused"
+        })
+    );
+    for text in [
+        "{}",
+        "[]",
+        r#"{"abstain":true}"#,
+        r#"{"rewrite":null,"rewrite_base64":false}"#,
+        r#"{"order":[1,0]}"#,
+        r#"{"mode":1}"#,
+    ] {
+        assert_eq!(
+            lower_output_decision(&json(text)),
+            lower_decision(&json(text)),
+            "{text}"
+        );
     }
 }
 
@@ -473,5 +578,17 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
             lower_rewrite(&json(bad)).is_err(),
             "rewrite should refuse {bad}"
         );
+    }
+    // Each refusal names its own cause: an unknown field is not worded as a bad order or abstain field.
+    assert_eq!(
+        lower_decision(&json(r#"{"verdict":"reject"}"#)),
+        Err(UNKNOWN_DECISION_FIELD)
+    );
+    for bad in [
+        r#"{"abstain":false}"#,
+        r#"{"prioritize":"x"}"#,
+        r#"{"order":[0],"prioritize":[1]}"#,
+    ] {
+        assert_eq!(lower_decision(&json(bad)), Err(INVALID_DECISION), "{bad}");
     }
 }
