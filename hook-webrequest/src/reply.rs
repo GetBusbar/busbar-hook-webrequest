@@ -27,7 +27,9 @@ use crate::ALIAS;
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
-const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
+pub(crate) const INVALID_DECISION: &str = "hook decision reply has invalid order or abstain fields";
+pub(crate) const INVALID_REWRITE_REPLY: &str =
+    "hook rewrite reply has an invalid abstain field or an unknown field";
 const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
 const INVALID_REWRITE: &str =
     "hook rewrite must be a JSON object or array, or rewrite_base64 a base64 string, not both";
@@ -262,10 +264,7 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
     }
     let order = optional_indices(reply.get("order"))?;
     let prioritize = optional_indices(reply.get("prioritize"))?;
-    let abstain = match reply.get("abstain").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => Some(v.as_bool().ok_or(INVALID_DECISION)?),
-    };
+    let abstain = optional_abstain(reply, INVALID_DECISION)?;
     if abstain == Some(true) {
         return Ok(Decision::Abstain);
     }
@@ -302,6 +301,14 @@ fn optional_indices(v: Option<&Value>) -> Result<Option<Vec<u32>>, &'static str>
         .ok_or(INVALID_DECISION)
 }
 
+/// `Some(flag)` for a boolean `abstain` member, `None` for an absent or null one, `err` for anything else.
+fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'static str> {
+    match reply.get("abstain").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or(err),
+    }
+}
+
 /// Read a rewrite reply. A malformed requested rewrite fails the call; decision-only fields cannot discard a
 /// valid rewrite or an explicit rejection.
 ///
@@ -320,15 +327,12 @@ pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> 
         verb(reply.get("rewrite_base64")),
     ) {
         (None, None) => {
-            let abstain = match reply.get("abstain").filter(|v| !v.is_null()) {
-                None => None,
-                Some(v) => Some(v.as_bool().ok_or(INVALID_DECISION)?),
-            };
+            let abstain = optional_abstain(reply, INVALID_REWRITE_REPLY)?;
             if abstain == Some(true) {
                 return Ok(Rewrite::Abstain);
             }
             if abstain == Some(false) || !all_known_reply_keys(members) {
-                return Err(INVALID_DECISION);
+                return Err(INVALID_REWRITE_REPLY);
             }
             Ok(Rewrite::Abstain)
         }
