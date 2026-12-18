@@ -162,13 +162,14 @@ fn generic_view_stage_names_the_member() {
 #[test]
 fn generic_view_rewrite_is_an_opaque_document() {
     let json = |s: &str| busbar_plugin_sdk::json::parse_typed(s.as_bytes()).unwrap();
+    let mut scratch = busbar_plugin_sdk::secure::SecureVec::new();
     assert_eq!(
-        lower_rewrite(&json(r#"{"rewrite":{"items":[3]}}"#)),
-        Ok(Rewrite::Replace(br#"{"items":[3]}"#.to_vec()))
+        lower_rewrite(&json(r#"{"rewrite":{"items":[3]}}"#), &mut scratch),
+        Ok(Rewrite::Replace(br#"{"items":[3]}"#))
     );
     assert_eq!(
-        lower_rewrite(&json(r#"{"rewrite_base64":"AG5vdCBqc29u"}"#)),
-        Ok(Rewrite::Replace(b"\x00not json".to_vec()))
+        lower_rewrite(&json(r#"{"rewrite_base64":"AG5vdCBqc29u"}"#), &mut scratch),
+        Ok(Rewrite::Replace(b"\x00not json"))
     );
     for bad in [
         r#"{"rewrite":3}"#,
@@ -177,7 +178,7 @@ fn generic_view_rewrite_is_an_opaque_document() {
         r#"{"rewrite_base64":7}"#,
         r#"{"rewrite":{},"rewrite_base64":"AA=="}"#,
     ] {
-        assert!(lower_rewrite(&json(bad)).is_err(), "{bad}");
+        assert!(lower_rewrite(&json(bad), &mut scratch).is_err(), "{bad}");
     }
 }
 

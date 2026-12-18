@@ -42,21 +42,21 @@ impl Say for Said {
         self.count += 1;
         Ok(())
     }
-    fn prefer(&mut self, order: &[u32]) -> Result<(), Full> {
+    fn prefer(&mut self, order: impl Iterator<Item = u32>) -> Result<(), Full> {
         self.verb = "prefer";
-        self.order = order.to_vec();
+        self.order = order.collect();
         self.count += 1;
         Ok(())
     }
-    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full> {
+    fn prioritize(&mut self, set: impl Iterator<Item = u32>) -> Result<(), Full> {
         self.verb = "prioritize";
-        self.order = set.to_vec();
+        self.order = set.collect();
         self.count += 1;
         Ok(())
     }
-    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full> {
+    fn restrict<'a>(&mut self, tags: impl Iterator<Item = &'a str>) -> Result<(), Full> {
         self.verb = "restrict";
-        self.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+        self.tags = tags.map(str::to_owned).collect();
         self.count += 1;
         Ok(())
     }

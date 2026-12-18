@@ -23,8 +23,8 @@ use busbar_plugin_sdk::typed::hook::{
 };
 use busbar_plugin_sdk::typed::{failed, Fail, Full};
 
+use crate::cold;
 use crate::json::{self, array, Obj};
-use crate::ALIAS;
 
 /// Which decision point the projection is for: the `op` the envelope carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,10 +136,9 @@ impl From<Bad> for Fail {
     fn from(bad: Bad) -> Self {
         match bad {
             Bad::Item(e) => Fail::from(e),
-            Bad::Twice(what) => Fail::failed_because(
-                failed::F_PROTOCOL,
-                format!("{ALIAS}: the view states one {what} key twice"),
-            ),
+            Bad::Twice(what) => {
+                Fail::failed_because(failed::F_PROTOCOL, cold::duplicate_view_key(what))
+            }
         }
     }
 }
@@ -217,9 +216,12 @@ impl<'a> View<'a> {
         match signal {
             Signal::GROUP => self.group = Some(text),
             Signal::CONTENT_TYPE => self.content_type = Some(text),
-            Signal::USER_SUBJECT if !self.tap => self.user = Some(text),
-            Signal::KEY_ID if !self.tap => self.key_id = Some(text),
-            Signal::KEY_NAME if !self.tap => self.key_name = Some(text),
+            Signal::USER_SUBJECT | Signal::KEY_ID | Signal::KEY_NAME if self.tap => {
+                self.projected_input_len = self.projected_input_len.saturating_sub(text.len());
+            }
+            Signal::USER_SUBJECT => self.user = Some(text),
+            Signal::KEY_ID => self.key_id = Some(text),
+            Signal::KEY_NAME => self.key_name = Some(text),
             Signal::STAGE_MEMBER => self.stage_member = Some(text),
             Signal::OUTCOME => self.outcome = Some(text),
             Signal::PREVIOUS_FAILURE => self.previous_failure = Some(text),

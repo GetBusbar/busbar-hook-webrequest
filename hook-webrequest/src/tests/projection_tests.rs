@@ -70,6 +70,23 @@ fn a_notify_projection_carries_no_candidates_and_no_user() {
     assert!(text(Op::Decide, &v).contains(r#""user":{"key_id":"k1"}"#));
 }
 
+#[test]
+fn omitted_identity_text_does_not_grow_the_notify_buffer() {
+    let notify = |identity: &str| {
+        let v = view(|v| {
+            for signal in [hook::S_USER_SUBJECT, hook::S_KEY_ID, hook::S_KEY_NAME] {
+                v.put_fact_text(signal, identity).unwrap();
+            }
+        });
+        write(Op::Notify, v.as_bytes()).unwrap()
+    };
+    // Equal record padding isolates the bytes of the three identity strings.
+    let short = notify("identity");
+    let long = notify(&"identity".repeat(512));
+    assert_eq!(long.as_slice(), short.as_slice());
+    assert_eq!(long.capacity(), short.capacity());
+}
+
 /// A view with every optional member: a candidate with each presence bit, tags and a tier; two budget buckets;
 /// the remaining budget; the user.
 fn full_view() -> Reply {
