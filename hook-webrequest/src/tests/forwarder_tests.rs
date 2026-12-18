@@ -8,7 +8,7 @@ use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::types::Status;
 
-use crate::forwarder::{forward_failed, headers, transport_text};
+use crate::forwarder::{forward_failed, headers, tap_transport_text, transport_text};
 use crate::reply::cap_exceeded;
 use crate::settings::target;
 use crate::FORWARD_FAILED;
@@ -60,6 +60,15 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     assert_eq!(
         transport_text(NeedErr::Timeout),
         "webrequest: request failed: error sending request"
+    );
+    // A tap's status-only FETCH states no body cap, so its limit failure is not worded as the reply cap.
+    assert_eq!(
+        tap_transport_text(NeedErr::Limit),
+        "webrequest: request failed: a core limit was exceeded"
+    );
+    assert_eq!(
+        tap_transport_text(NeedErr::Timeout),
+        transport_text(NeedErr::Timeout)
     );
 }
 
@@ -250,9 +259,42 @@ fn a_failed_or_non_2xx_notify_emits_notify_dropped() {
         "webrequest: request failed: error sending request; notify dropped"
     );
 
+    let (verb, logs) = drive_notify(need_status::LIMIT, 0);
+    assert_eq!(verb, Some(kind::VERB_ABSTAIN));
+    assert_eq!(logs.len(), 1);
+    assert_eq!(
+        logs[0].2,
+        "webrequest: request failed: a core limit was exceeded; notify dropped"
+    );
+
     for ok_status in [200, 301] {
         let (verb, logs) = drive_notify(need_status::OK, ok_status);
         assert_eq!(verb, Some(kind::VERB_ABSTAIN));
         assert!(logs.is_empty(), "{ok_status}: {logs:?}");
+    }
+
+    // `open` forwards each settings warning to the host log as one WARN: a clamp under 7154, an unknown key by name.
+    for (bag, error, word) in [
+        (
+            &br#"{"url":"https://h.example/","timeout_ms":60000}"#[..],
+            u32::from(crate::TIMEOUT_CLAMPED),
+            "timeout_ms",
+        ),
+        (
+            &br#"{"url":"https://h.example/","retries":3}"#[..],
+            0,
+            "retries",
+        ),
+    ] {
+        LOGS.with_borrow_mut(Vec::clear);
+        let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
+        match image.open::<kind::Marker>(&LOG_HOST, bag.to_vec(), 0, &mut lease) {
+            OpenAnswer::Done(_, Some(_)) => {}
+            _ => panic!("open must give an instance"),
+        }
+        let logs = LOGS.with_borrow_mut(std::mem::take);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!((logs[0].0, logs[0].1), (level::WARN, error), "{logs:?}");
+        assert!(logs[0].2.contains(word), "{logs:?}");
     }
 }

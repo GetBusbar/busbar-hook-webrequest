@@ -122,7 +122,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
     de.end().map_err(|e| invalid(e.into()))?;
     // A key stated twice is refused: the tree keeps one member per key.
     if notes.repeated.get() {
-        return Err(shape_refused());
+        return Err(repeated_refused());
     }
     Ok(Doc { members })
 }
@@ -411,6 +411,11 @@ fn shape_refused() -> String {
     format!(
         "{ALIAS}: invalid plugin config: settings.url must be a string; settings.timeout_ms must be a non-negative integer or null; each may be given at most once"
     )
+}
+
+/// A key stated twice, at any depth: named as such, never as one of the known settings.
+pub(crate) fn repeated_refused() -> String {
+    format!("{ALIAS}: invalid plugin config: an object states the same key more than once")
 }
 
 fn storage_refused() -> String {

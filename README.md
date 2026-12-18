@@ -195,7 +195,9 @@ before delivery:
    `{"reject":{"status":403,"message":"Output refused"}}` if screening fails or the service cannot
    screen the document.
 
-Core refuses other verdicts at this stage.
+Core refuses other verdicts at this stage. A `rewrite` or `rewrite_base64` without a `reject`
+fails the hook (`BUSBAR-…-7151`) instead of being read as an abstain, so a redaction attempt
+never releases the unredacted output.
 
 ### Failures are failures
 
@@ -211,7 +213,8 @@ binding's `on_error` applies:
   is reached (see the reply tables: a `reject` wins before any other field is read, a `restrict`
   wins before `order`, `prioritize` and `abstain`, and `transform` ignores the decision fields). A
   reply with no verdict fails when it says `"abstain": false` or holds an unrecognized top-level
-  key; one that says `"abstain": true` abstains without the unknown-key check.
+  key; one that says `"abstain": true` abstains without the unknown-key check. At the output
+  stage, a `rewrite` or `rewrite_base64` with no `reject` fails.
 
 An error status is reported with the backend status fact. An abstain is only ever deliberate. It
 happens in three cases:
@@ -295,8 +298,8 @@ Busbar's internal Git remote at the tag named in the workspace `Cargo.toml`. `Ca
 the resolved commit.
 
 ```sh
-cargo build --release -p busbar-hook-webrequest-plugin --features dropped-in   # cdylib exporting busbar_plugin
-cargo test
+cargo build --release --locked -p busbar-hook-webrequest-plugin --lib --features dropped-in   # cdylib exporting busbar_plugin
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_hook_webrequest_plugin.so" cargo test --release --workspace --locked
 ```
 
 The plugin crate builds both a `cdylib` and an `rlib`, and the `dropped-in` feature alone gates the

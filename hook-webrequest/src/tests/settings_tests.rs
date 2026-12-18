@@ -4,7 +4,7 @@
 //! The settings document: what `check` and `open` accept, the credential rules, and the 1.x `timeout_ms`
 //! conversion (IF §7.2, WBS rule 14: the timeout is core's `limits.timeout_ms` now).
 
-use crate::settings::{load, target, MAX_TIMEOUT_MS};
+use crate::settings::{load, repeated_refused, target, MAX_TIMEOUT_MS};
 use crate::TIMEOUT_CLAMPED;
 
 fn refused(text: &str) -> String {
@@ -283,7 +283,8 @@ fn a_repeated_key_is_refused() {
         r#"{"url":"https://h.example/","timeout_ms":1,"timeout_ms":2}"#,
         r#"{"url":"https://h.example/","extra":{"a":1,"a":2}}"#,
     ] {
-        assert!(load(bag.as_bytes()).is_err(), "{bag}");
+        // Named as a repeated key, never as one of the known settings being malformed.
+        assert_eq!(refused(bag), repeated_refused(), "{bag}");
     }
 }
 

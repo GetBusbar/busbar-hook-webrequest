@@ -93,15 +93,15 @@ impl Hook for Webrequest {
             ));
         };
         // The POST body is wiped and released as soon as the FETCH has answered.
-        let sent = {
-            let body = view.read(|view| projection::write(op, view))?;
-            self.forward(cx, op, &body).await
+        let (sent, output) = {
+            let envelope = view.read(|view| projection::write(op, view))?;
+            (self.forward(cx, op, &envelope.body).await, envelope.output)
         };
         if op == Op::Notify {
             // Fire and forget: a tap can never delay or fail the served request.
             let dropped = match sent {
                 Ok(got) => reply::delivered(got.status).err().map(|why| why.text),
-                Err(e) => Some(transport_text(e)),
+                Err(e) => Some(tap_transport_text(e)),
             };
             if let Some(why) = dropped {
                 cx.services().log_error(
@@ -118,7 +118,12 @@ impl Hook for Webrequest {
         };
         let malformed = |why: &str| reply_failed(format!("{ALIAS}: {why}").into());
         if op == Op::Decide {
-            reply::decision_answer(out, &reply::lower_decision(&value).map_err(malformed)?)?;
+            let decision = if output {
+                reply::lower_output_decision(&value)
+            } else {
+                reply::lower_decision(&value)
+            };
+            reply::decision_answer(out, &decision.map_err(malformed)?)?;
         } else {
             reply::rewrite_answer(out, &reply::lower_rewrite(&value).map_err(malformed)?)?;
         }
@@ -167,6 +172,14 @@ pub(crate) fn transport_text(e: NeedErr) -> String {
     match e {
         NeedErr::Limit => reply::cap_exceeded(),
         _ => format!("{ALIAS}: request failed: error sending request"),
+    }
+}
+
+/// A tap's transport failure: its status-only FETCH states no body cap, so a limit is core's, not the reply cap.
+pub(crate) fn tap_transport_text(e: NeedErr) -> String {
+    match e {
+        NeedErr::Limit => format!("{ALIAS}: request failed: a core limit was exceeded"),
+        _ => transport_text(e),
     }
 }
 
