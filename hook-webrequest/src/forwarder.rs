@@ -13,7 +13,7 @@ use busbar_plugin_sdk::typed::{
 use crate::projection::{self, Op};
 use crate::reply::{self, Failure, MAX_REPLY_BYTES};
 use crate::settings::{self, Converted, Target};
-use crate::{ALIAS, ERRORS, FORWARD_FAILED, NOTIFY_DROPPED, SETTINGS_REFUSED};
+use crate::{cold, ERRORS, FORWARD_FAILED, NOTIFY_DROPPED, SETTINGS_REFUSED};
 
 /// The forwarder: its target, and what `open` converted (written back by `settled`).
 #[derive(Debug)]
@@ -60,7 +60,7 @@ impl Plugin for Webrequest {
     fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let loaded = settings::load(settings).map_err(refuse)?;
         let url = std::str::from_utf8(&loaded.target.url)
-            .map_err(|_| refuse(format!("{ALIAS}: settings.url is not UTF-8")))?;
+            .map_err(|_| refuse(cold::invalid_url_encoding()))?;
         ends.fetch(url, egress::LOOPBACK_ALLOWED);
         Ok(())
     }
@@ -89,7 +89,7 @@ impl Hook for Webrequest {
         let Some(op) = Op::of(point) else {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
-                format!("{ALIAS}: no such decision point ({})", point.number()),
+                cold::unsupported_point(point),
             ));
         };
         // The POST body is wiped and released as soon as the FETCH has answered.
@@ -101,23 +101,22 @@ impl Hook for Webrequest {
             // Fire and forget: a tap can never delay or fail the served request.
             let dropped = match sent {
                 Ok(got) => reply::delivered(got.status).err().map(|why| why.text),
-                Err(e) => Some(tap_transport_text(e)),
+                Err(e) => Some(cold::tap_transport_text(e)),
             };
-            if let Some(why) = dropped {
-                cx.services().log_error(
-                    level::WARN,
-                    NOTIFY_DROPPED,
-                    &format!("{why}; notify dropped"),
-                );
+            if let Some(mut why) = dropped {
+                why.push_str("; notify dropped");
+                cx.services().log_error(level::WARN, NOTIFY_DROPPED, &why);
             }
             return Ok(out.abstain()?);
         }
-        let value = {
+        let (value, mut scratch) = {
             let got = sent.map_err(forward_failed)?;
-            reply::interpret(got.status, &got.body).map_err(reply_failed)?
+            let value = reply::interpret(got.status, &got.body).map_err(reply_failed)?;
+            (value, got.body)
         };
-        let malformed = |why: &str| reply_failed(format!("{ALIAS}: {why}").into());
+        let malformed = |why: &str| reply_failed(cold::malformed(why).into());
         if op == Op::Decide {
+            drop(scratch);
             let decision = if output {
                 reply::lower_output_decision(&value)
             } else {
@@ -125,7 +124,10 @@ impl Hook for Webrequest {
             };
             reply::decision_answer(out, &decision.map_err(malformed)?)?;
         } else {
-            reply::rewrite_answer(out, &reply::lower_rewrite(&value).map_err(malformed)?)?;
+            reply::rewrite_answer(
+                out,
+                &reply::lower_rewrite(&value, &mut scratch).map_err(malformed)?,
+            )?;
         }
         Ok(())
     }
@@ -167,27 +169,11 @@ pub(crate) fn headers(basic: Option<&[u8]>) -> ([(&'static str, &[u8]); 3], usiz
     (all, 2 + usize::from(basic.is_some()))
 }
 
-/// The text a transport failure is worded in: a fixed prefix, never the target.
-pub(crate) fn transport_text(e: NeedErr) -> String {
-    match e {
-        NeedErr::Limit => reply::cap_exceeded(),
-        _ => format!("{ALIAS}: request failed: error sending request"),
-    }
-}
-
-/// A tap's transport failure: its status-only FETCH states no body cap, so a limit is core's, not the reply cap.
-pub(crate) fn tap_transport_text(e: NeedErr) -> String {
-    match e {
-        NeedErr::Limit => format!("{ALIAS}: request failed: a core limit was exceeded"),
-        _ => transport_text(e),
-    }
-}
-
 /// A failed FETCH as the hook failing: the failure's facts (`Fail::from`) under this plugin's words and number,
 /// so the hook binding's `on_error` applies.
 pub(crate) fn forward_failed(e: NeedErr) -> Fail {
     let base = Fail::from(e);
-    let text = transport_text(e);
+    let text = cold::transport_text(e);
     let fail = if matches!(e, NeedErr::Denied | NeedErr::Absent | NeedErr::Taken) {
         Fail::refused_because(base.code(), text)
     } else {

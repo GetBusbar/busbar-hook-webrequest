@@ -13,14 +13,14 @@
 use std::collections::BTreeSet;
 
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::http1;
 use busbar_plugin_sdk::json::{
-    self as sdk_json, JsonContainerTrait as _, JsonValueMutTrait as _, JsonValueTrait as _, Value,
+    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
 };
+use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::hook::OpinionIo;
 use busbar_plugin_sdk::typed::Full;
 
-use crate::ALIAS;
+use crate::cold;
 
 /// Maximum reply body accepted from the target, in bytes: the reply is a small ranking or verdict object, so a
 /// body past this is a hostile or buggy target. The FETCH states it as its `max_body`.
@@ -66,41 +66,36 @@ impl From<String> for Failure {
     }
 }
 
-/// What a decision point's reply means. Its text is borrowed from the parsed reply.
+/// What a decision point's reply means. Its text and rankings borrow from the parsed reply.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Decision<'a> {
     /// No opinion.
     Abstain,
     /// Prefer this order of candidate indices (an empty order is an abstain).
-    Prefer(Vec<u32>),
+    Prefer(&'a sdk_json::Array),
     /// Prefer an unordered set (an empty set is an abstain).
-    Prioritize(Vec<u32>),
+    Prioritize(&'a sdk_json::Array),
     /// Refuse the request. `status` is the hook's own opinion, `None` when it stated none that fits.
     Reject {
         status: Option<u16>,
         message: &'a str,
     },
     /// Narrow to the candidates carrying any of these tags.
-    Restrict(Vec<&'a str>),
+    Restrict(&'a sdk_json::Array),
 }
 
-/// What a rewrite point's reply means. Its text is borrowed from the parsed reply.
+/// What a rewrite point's reply means. Its text and bytes are borrowed from the parsed reply or scratch buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Rewrite<'a> {
     /// No change.
     Abstain,
     /// Rewrite the request: the replacement content document's bytes, opaque here.
-    Replace(Vec<u8>),
+    Replace(&'a [u8]),
     /// Refuse the request.
     Reject {
         status: Option<u16>,
         message: &'a str,
     },
-}
-
-/// Whether `status` fits the three-digit HTTP status field (a syntax check, not a success predicate).
-fn is_status_code(status: u16) -> bool {
-    (100..1000).contains(&status)
 }
 
 /// The body of a 2xx answer to a decision or rewrite op, parsed.
@@ -114,30 +109,22 @@ fn is_status_code(status: u16) -> bool {
 pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
-        return Err(cap_exceeded().into());
+        return Err(cold::cap_exceeded().into());
     }
     if body.is_empty() {
-        return Err(format!("{ALIAS}: empty reply (HTTP status {status})").into());
+        return Err(cold::empty_reply(status).into());
     }
-    let mut value: Value = sdk_json::parse(body).map_err(|_| {
-        if sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH) {
-            format!(
-                "{ALIAS}: reply exceeded max nesting depth ({} bytes)",
-                body.len()
-            )
-        } else {
-            format!("{ALIAS}: invalid JSON reply ({} bytes)", body.len())
-        }
+    let value: Value = sdk_json::parse(body).map_err(|_| {
+        let too_deep = sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH);
+        cold::invalid_json(body.len(), too_deep)
     })?;
     if has_duplicate_keys(&value) {
-        return Err(format!("{ALIAS}: invalid JSON reply: duplicate object key").into());
+        return Err(cold::malformed("invalid JSON reply: duplicate object key").into());
     }
-    normalize_objects(&mut value);
     Ok(value)
 }
 
-/// Whether any object in `value` states the same key more than once. Must run before
-/// [`normalize_objects`] collapses duplicate keys via `as_object_mut`.
+/// Check the original members of every object, including subtrees ignored by the verdict.
 fn has_duplicate_keys(value: &Value) -> bool {
     if let Some(items) = value.as_array() {
         return items.iter().any(has_duplicate_keys);
@@ -154,20 +141,6 @@ fn has_duplicate_keys(value: &Value) -> bool {
     false
 }
 
-/// Normalize every object into key-sorted map form, matching `sdk_json::parse_value`.
-fn normalize_objects(value: &mut Value) {
-    if let Some(items) = value.as_array_mut() {
-        items.iter_mut().for_each(normalize_objects);
-        return;
-    }
-    let Some(members) = value.as_object_mut() else {
-        return;
-    };
-    members
-        .iter_mut()
-        .for_each(|(_, member)| normalize_objects(member));
-}
-
 fn all_known_reply_keys(members: &sdk_json::Map) -> bool {
     members.iter().all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k))
 }
@@ -182,43 +155,11 @@ pub(crate) fn delivered(status: u16) -> Result<(), Failure> {
 }
 
 fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
-    if !is_status_code(status) {
-        return Err(format!("{ALIAS}: target answered no valid HTTP status (got {status})").into());
+    match status {
+        200..=299 => Ok(()),
+        300..=399 if accept_redirect => Ok(()),
+        _ => Err(cold::status_failure(status)),
     }
-    if (400..600).contains(&status) {
-        return Err(Failure {
-            text: error_status(status),
-            status: Some(status),
-        });
-    }
-    if (300..400).contains(&status) {
-        if accept_redirect {
-            return Ok(());
-        }
-        return Err(format!(
-            "{ALIAS}: target answered a redirect that was not followed (HTTP status {status})"
-        )
-        .into());
-    }
-    if !(200..300).contains(&status) {
-        return Err(
-            format!("{ALIAS}: target answered a non-success HTTP status ({status})").into(),
-        );
-    }
-    Ok(())
-}
-
-/// The failure for an error status (4xx/5xx), worded without the URL and with the canonical reason phrase (the
-/// FETCH answer carries none).
-fn error_status(code: u16) -> String {
-    let class = if code < 500 { "client" } else { "server" };
-    let phrase = http1::reason_phrase(code).unwrap_or("<unknown status code>");
-    format!("{ALIAS}: target returned an error status: HTTP status {class} error ({code} {phrase})")
-}
-
-/// The failure for a body past [`MAX_REPLY_BYTES`].
-pub(crate) fn cap_exceeded() -> String {
-    format!("{ALIAS}: response exceeded {MAX_REPLY_BYTES} byte cap")
 }
 
 /// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).
@@ -254,18 +195,14 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
         let Some(tags) = r.get("tags_any").and_then(|t| t.as_array()) else {
             return Err(INVALID_RESTRICTION);
         };
-        let mut kept = Vec::new();
-        for tag in tags.iter() {
-            // A NUL is the wire's tag separator: a tag holding one would split into two on the host.
-            let Some(tag) = tag.as_str().filter(|t| !t.contains('\0')) else {
-                return Err(INVALID_RESTRICTION);
-            };
-            let tag = tag.trim();
-            if !tag.is_empty() {
-                kept.push(tag);
-            }
+        // A NUL is the wire's tag separator: a tag holding one would split into two on the host.
+        if tags
+            .iter()
+            .any(|tag| tag.as_str().is_none_or(|t| t.contains('\0')))
+        {
+            return Err(INVALID_RESTRICTION);
         }
-        return Ok(Decision::Restrict(kept));
+        return Ok(Decision::Restrict(tags));
     }
     let order = optional_indices(reply.get("order"))?;
     let prioritize = optional_indices(reply.get("prioritize"))?;
@@ -277,11 +214,11 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
         return if order.is_some() {
             Err(INVALID_DECISION)
         } else {
-            Ok(Decision::Prioritize(indices(set)))
+            Ok(Decision::Prioritize(set))
         };
     }
     if let Some(order) = order {
-        return Ok(Decision::Prefer(indices(order)));
+        return Ok(Decision::Prefer(order));
     }
     if abstain == Some(false) {
         return Err(INVALID_DECISION);
@@ -312,7 +249,7 @@ fn index(v: &Value) -> Option<u32> {
 }
 
 /// `Some(array)` for an array of candidate indices, `None` for an absent or null member, an error for anything
-/// else. Checked in place, so only the verdict chosen is materialized ([`indices`]).
+/// else. Validate both fields before abstention, then stream only the chosen array to the sink.
 fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'static str> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -321,11 +258,6 @@ fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'sta
         .filter(|items| items.iter().all(|i| index(i).is_some()))
         .map(Some)
         .ok_or(INVALID_DECISION)
-}
-
-/// The indices of an array [`optional_indices`] accepted.
-fn indices(items: &sdk_json::Array) -> Vec<u32> {
-    items.iter().filter_map(index).collect()
 }
 
 /// `Some(flag)` for a boolean `abstain` member, `None` for an absent or null one, `err` for anything else.
@@ -341,7 +273,11 @@ fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'
 ///
 /// # Errors
 /// The failure text.
-pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> {
+pub(crate) fn lower_rewrite<'a>(
+    reply: &'a Value,
+    scratch: &'a mut SecureVec,
+) -> Result<Rewrite<'a>, &'static str> {
+    scratch.clear();
     let Some(members) = reply.as_object() else {
         return Err(INVALID_REPLY);
     };
@@ -365,14 +301,18 @@ pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> 
         }
         // The document is the plane's: this hook checks only that it is one (an object or an array) and
         // passes its bytes on; the plane that declared the content type judges it.
-        (Some(doc), None) if doc.is_object() || doc.is_array() => sdk_json::to_vec(doc)
-            .map(Rewrite::Replace)
-            .map_err(|_| INVALID_REWRITE),
+        // The SDK's `sort_keys` orders even unmodified objects recursively during serialization.
+        (Some(doc), None) if doc.is_object() || doc.is_array() => {
+            if sdk_json::to_writer(&mut *scratch, doc).is_err() {
+                scratch.clear();
+                return Err(INVALID_REWRITE);
+            }
+            Ok(Rewrite::Replace(scratch.as_slice()))
+        }
         (None, Some(encoded)) => {
             let text = encoded.as_str().ok_or(INVALID_REWRITE)?;
-            codec::base64_decode(text.as_bytes())
-                .map(|bytes| Rewrite::Replace(bytes.into_vec()))
-                .ok_or(INVALID_REWRITE)
+            *scratch = codec::base64_decode(text.as_bytes()).ok_or(INVALID_REWRITE)?;
+            Ok(Rewrite::Replace(scratch.as_slice()))
         }
         _ => Err(INVALID_REWRITE),
     }
@@ -382,9 +322,9 @@ pub(crate) fn lower_rewrite(reply: &Value) -> Result<Rewrite<'_>, &'static str> 
 /// [`OpinionIo`]).
 pub(crate) trait Say {
     fn abstain(&mut self) -> Result<(), Full>;
-    fn prefer(&mut self, order: &[u32]) -> Result<(), Full>;
-    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full>;
-    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full>;
+    fn prefer(&mut self, order: impl Iterator<Item = u32>) -> Result<(), Full>;
+    fn prioritize(&mut self, set: impl Iterator<Item = u32>) -> Result<(), Full>;
+    fn restrict<'a>(&mut self, tags: impl Iterator<Item = &'a str>) -> Result<(), Full>;
     fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full>;
     fn rewrite(&mut self, body: &[u8]) -> Result<(), Full>;
 }
@@ -393,14 +333,14 @@ impl Say for OpinionIo {
     fn abstain(&mut self) -> Result<(), Full> {
         OpinionIo::abstain(self)
     }
-    fn prefer(&mut self, order: &[u32]) -> Result<(), Full> {
-        OpinionIo::prefer(self, order.iter().copied())
+    fn prefer(&mut self, order: impl Iterator<Item = u32>) -> Result<(), Full> {
+        OpinionIo::prefer(self, order)
     }
-    fn prioritize(&mut self, set: &[u32]) -> Result<(), Full> {
-        OpinionIo::prioritize(self, set.iter().copied())
+    fn prioritize(&mut self, set: impl Iterator<Item = u32>) -> Result<(), Full> {
+        OpinionIo::prioritize(self, set)
     }
-    fn restrict(&mut self, tags: &[&str]) -> Result<(), Full> {
-        OpinionIo::restrict(self, tags.iter().copied())
+    fn restrict<'a>(&mut self, tags: impl Iterator<Item = &'a str>) -> Result<(), Full> {
+        OpinionIo::restrict(self, tags)
     }
     fn reject(&mut self, status: Option<u16>, message: &str) -> Result<(), Full> {
         OpinionIo::reject(self, status, message)
@@ -415,10 +355,15 @@ pub(crate) fn decision_answer(out: &mut impl Say, decision: &Decision<'_>) -> Re
     match decision {
         Decision::Abstain => out.abstain(),
         Decision::Prefer(order) | Decision::Prioritize(order) if order.is_empty() => out.abstain(),
-        Decision::Prefer(order) => out.prefer(order),
-        Decision::Prioritize(set) => out.prioritize(set),
+        Decision::Prefer(order) => out.prefer(order.iter().filter_map(index)),
+        Decision::Prioritize(set) => out.prioritize(set.iter().filter_map(index)),
         Decision::Reject { status, message } => out.reject(*status, message),
-        Decision::Restrict(tags) => out.restrict(tags),
+        Decision::Restrict(tags) => out.restrict(
+            tags.iter()
+                .filter_map(|t| t.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
+        ),
     }
 }
 
