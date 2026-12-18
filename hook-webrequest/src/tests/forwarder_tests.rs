@@ -8,8 +8,8 @@ use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::types::Status;
 
-use crate::forwarder::{forward_failed, headers, tap_transport_text, transport_text};
-use crate::reply::cap_exceeded;
+use crate::cold::{cap_exceeded, tap_transport_text, transport_text};
+use crate::forwarder::{forward_failed, headers};
 use crate::settings::target;
 use crate::FORWARD_FAILED;
 
@@ -68,7 +68,7 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     );
     assert_eq!(
         tap_transport_text(NeedErr::Timeout),
-        transport_text(NeedErr::Timeout)
+        "webrequest: request failed: timed out"
     );
 }
 
@@ -256,7 +256,7 @@ fn a_failed_or_non_2xx_notify_emits_notify_dropped() {
     assert_eq!(logs[0].1, u32::from(NOTIFY_DROPPED));
     assert_eq!(
         logs[0].2,
-        "webrequest: request failed: error sending request; notify dropped"
+        "webrequest: request failed: timed out; notify dropped"
     );
 
     let (verb, logs) = drive_notify(need_status::LIMIT, 0);

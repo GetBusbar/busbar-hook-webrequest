@@ -5,7 +5,9 @@
 
 use super::{said_decision, said_rewrite, Said};
 use busbar_plugin_sdk::json::{self as sdk_json, Value};
+use busbar_plugin_sdk::secure::SecureVec;
 
+use crate::cold::cap_exceeded;
 use crate::reply::*;
 
 fn json(text: &str) -> Value {
@@ -106,17 +108,14 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         lower_decision(&json(r#"{"abstain":true}"#)),
         Ok(Decision::Abstain)
     );
-    assert_eq!(
-        lower_decision(&json(r#"{"order":[2,0]}"#)),
-        Ok(Decision::Prefer(vec![2, 0]))
+    assert_ranking(&json(r#"{"order":[2,0]}"#), "prefer", &[2, 0]);
+    assert_ranking(&json(r#"{"prioritize":[1]}"#), "prioritize", &[1]);
+    let said = said_decision(
+        &lower_decision(&json(r#"{"restrict":{"tags_any":[" a ","","b"]}}"#)).unwrap(),
     );
     assert_eq!(
-        lower_decision(&json(r#"{"prioritize":[1]}"#)),
-        Ok(Decision::Prioritize(vec![1]))
-    );
-    assert_eq!(
-        lower_decision(&json(r#"{"restrict":{"tags_any":[" a ","","b"]}}"#)),
-        Ok(Decision::Restrict(vec!["a", "b"]))
+        (said.verb, said.tags),
+        ("restrict", vec!["a".to_owned(), "b".to_owned()])
     );
     // A reject takes precedence over everything, and an out-of-range status is no status.
     assert_eq!(
@@ -151,9 +150,10 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         r#"{"restrict":{"tags_any":["eu"]},"order":[1,0]}"#,
         r#"{"restrict":{"tags_any":["eu"]},"order":"x","prioritize":[-1]}"#,
     ] {
+        let said = said_decision(&lower_decision(&json(text)).unwrap());
         assert_eq!(
-            lower_decision(&json(text)),
-            Ok(Decision::Restrict(vec!["eu"])),
+            (said.verb, said.tags),
+            ("restrict", vec!["eu".to_owned()]),
             "{text}"
         );
     }
@@ -178,13 +178,14 @@ fn decisions_lower_as_1_5_5_lowered_them() {
 /// A reject wins over every other verb at both ops, and malformed reject details are still a reject.
 #[test]
 fn a_reject_wins_over_every_verb_whatever_its_details() {
+    let mut scratch = SecureVec::new();
     for text in [
         r#"{"reject":{"status":451,"message":"m"},"rewrite":{"items":[]}}"#,
         r#"{"reject":{"status":451,"message":"m"},"rewrite_base64":"AA=="}"#,
         r#"{"reject":{"status":451,"message":"m"},"rewrite":3}"#,
     ] {
         assert_eq!(
-            lower_rewrite(&json(text)),
+            lower_rewrite(&json(text), &mut scratch),
             Ok(Rewrite::Reject {
                 status: Some(451),
                 message: "m"
@@ -216,7 +217,7 @@ fn a_reject_wins_over_every_verb_whatever_its_details() {
             "{text}"
         );
         assert_eq!(
-            lower_rewrite(&json(text)),
+            lower_rewrite(&json(text), &mut scratch),
             Ok(Rewrite::Reject {
                 status: None,
                 message: ""
@@ -270,24 +271,34 @@ fn an_output_gate_rewrite_fails_instead_of_abstaining() {
 
 #[test]
 fn rewrites_lower_to_an_opaque_document() {
-    assert_eq!(lower_rewrite(&json("{}")), Ok(Rewrite::Abstain));
+    let mut scratch = SecureVec::new();
     assert_eq!(
-        lower_rewrite(&json(r#"{"rewrite":null,"rewrite_base64":false}"#)),
+        lower_rewrite(&json("{}"), &mut scratch),
+        Ok(Rewrite::Abstain)
+    );
+    assert_eq!(
+        lower_rewrite(
+            &json(r#"{"rewrite":null,"rewrite_base64":false}"#),
+            &mut scratch
+        ),
         Ok(Rewrite::Abstain)
     );
     // A 1.5.5 target's document passes through as the same JSON document it sent; the plane judges it.
     let doc = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
-    let Ok(Rewrite::Replace(bytes)) = lower_rewrite(&json(&format!(r#"{{"rewrite":{doc}}}"#)))
-    else {
+    let reply = json(&format!(r#"{{"rewrite":{doc}}}"#));
+    let Ok(Rewrite::Replace(bytes)) = lower_rewrite(&reply, &mut scratch) else {
         panic!("a document rewrite is a replacement");
     };
-    assert_eq!(sdk_json::parse_typed(&bytes).unwrap(), json(doc));
+    assert_eq!(sdk_json::parse_typed(bytes).unwrap(), json(doc));
     assert_eq!(
-        lower_rewrite(&json(r#"{"rewrite":[1]}"#)),
-        Ok(Rewrite::Replace(b"[1]".to_vec()))
+        lower_rewrite(&json(r#"{"rewrite":[1]}"#), &mut scratch),
+        Ok(Rewrite::Replace(b"[1]"))
     );
     assert_eq!(
-        lower_rewrite(&json(r#"{"reject":{"status":451,"message":"m"}}"#)),
+        lower_rewrite(
+            &json(r#"{"reject":{"status":451,"message":"m"}}"#),
+            &mut scratch
+        ),
         Ok(Rewrite::Reject {
             status: Some(451),
             message: "m"
@@ -302,7 +313,7 @@ fn rewrites_lower_to_an_opaque_document() {
         r#"{"rewrite":[1],"rewrite_base64":"AA=="}"#,
         r#"{"abstain":"x"}"#,
     ] {
-        assert!(lower_rewrite(&json(bad)).is_err(), "{bad}");
+        assert!(lower_rewrite(&json(bad), &mut scratch).is_err(), "{bad}");
     }
     // A malformed transform reply is worded as a rewrite reply, never as a decision's order field.
     for bad in [
@@ -311,7 +322,7 @@ fn rewrites_lower_to_an_opaque_document() {
         r#"{"mode":1}"#,
     ] {
         assert_eq!(
-            lower_rewrite(&json(bad)),
+            lower_rewrite(&json(bad), &mut scratch),
             Err(INVALID_REWRITE_REPLY),
             "{bad}"
         );
@@ -322,16 +333,23 @@ fn rewrites_lower_to_an_opaque_document() {
     );
 }
 
+fn assert_ranking(reply: &Value, verb: &str, indices: &[u32]) {
+    let said = said_decision(&lower_decision(reply).unwrap());
+    assert_eq!(said.verb, verb);
+    assert_eq!(said.order, indices);
+}
+
 #[test]
 fn both_order_verbs_preserve_boundary_indices() {
-    for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
-        for (decision, verb) in [
-            (Decision::Prefer(indices.clone()), "prefer"),
-            (Decision::Prioritize(indices.clone()), "prioritize"),
-        ] {
-            let said = said_decision(&decision);
-            assert_eq!((said.verb, said.order), (verb, indices.clone()));
+    for (field, verb) in [("order", "prefer"), ("prioritize", "prioritize")] {
+        for indices in [vec![u32::MAX], vec![0, u32::MAX, 1]] {
+            let reply = ok(format!(r#"{{"{field}":{indices:?}}}"#).as_bytes()).unwrap();
+            assert_ranking(&reply, verb, &indices);
         }
+        let empty = json(&format!(r#"{{"{field}":[]}}"#));
+        assert_ranking(&empty, "abstain", &[]);
+        let invalid = json(&format!(r#"{{"{field}":[0,4294967296],"abstain":true}}"#));
+        assert_eq!(lower_decision(&invalid), Err(INVALID_DECISION));
     }
 }
 
@@ -340,12 +358,6 @@ fn answers_carry_the_verdict_and_its_data() {
     let mut said = Said::default();
     said.abstain().unwrap();
     assert_eq!(said.verb, "abstain");
-
-    let said = said_decision(&Decision::Prefer(vec![2, 0]));
-    assert_eq!((said.verb, said.order), ("prefer", vec![2, 0]));
-
-    // An empty order is an abstain.
-    assert_eq!(said_decision(&Decision::Prefer(vec![])).verb, "abstain");
 
     let said = said_decision(&Decision::Reject {
         status: Some(429),
@@ -356,13 +368,14 @@ fn answers_carry_the_verdict_and_its_data() {
         ("reject", Some(429), "slow")
     );
 
-    let said = said_decision(&Decision::Restrict(vec!["a", "b"]));
+    let restricted = json(r#"{"restrict":{"tags_any":["a","b"]}}"#);
+    let said = said_decision(&lower_decision(&restricted).unwrap());
     assert_eq!(
         (said.verb, said.tags),
         ("restrict", vec!["a".to_owned(), "b".to_owned()])
     );
 
-    let said = said_rewrite(&Rewrite::Replace(b"{\"items\":[]}".to_vec()));
+    let said = said_rewrite(&Rewrite::Replace(b"{\"items\":[]}"));
     assert_eq!(
         (said.verb, said.body.as_slice()),
         ("rewrite", &b"{\"items\":[]}"[..])
@@ -458,44 +471,57 @@ fn a_null_abstain_is_not_stated() {
         lower_decision(&json(r#"{"abstain":null}"#)),
         Ok(Decision::Abstain)
     );
-    assert_eq!(
-        lower_decision(&json(r#"{"abstain":null,"order":[1,0]}"#)),
-        Ok(Decision::Prefer(vec![1, 0]))
+    assert_ranking(
+        &json(r#"{"abstain":null,"order":[1,0]}"#),
+        "prefer",
+        &[1, 0],
     );
+    let mut scratch = SecureVec::new();
     assert_eq!(
-        lower_rewrite(&json(r#"{"abstain":null}"#)),
+        lower_rewrite(&json(r#"{"abstain":null}"#), &mut scratch),
         Ok(Rewrite::Abstain)
     );
+}
+
+#[test]
+fn rewrite_serialization_orders_nested_keys_without_normalizing_the_reply() {
+    use busbar_plugin_sdk::json::JsonContainerTrait as _;
+
+    let mut scratch = SecureVec::new();
+    let reply = ok(br#"{"rewrite":{"z":[{"y":1,"x":2}],"a":0},"ignored":{"b":1,"a":2}}"#).unwrap();
+    assert_eq!(
+        lower_rewrite(&reply, &mut scratch),
+        Ok(Rewrite::Replace(br#"{"a":0,"z":[{"x":2,"y":1}]}"#))
+    );
+    let ignored = reply["ignored"].as_object().unwrap();
+    assert_eq!(ignored.iter().next().unwrap().0, "b");
 }
 
 /// An opaque rewrite preserves exact JSON numbers (above u64, high-precision decimals, `-0`, and
 /// numbers beyond f64) while typed decision/reject fields still apply their typed checks.
 #[test]
 fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate() {
+    let mut scratch = SecureVec::new();
     let body = br#"{"rewrite":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}}"#;
     let reply = ok(body).expect("exact JSON rewrite reply parses");
     assert_eq!(
-        lower_rewrite(&reply),
+        lower_rewrite(&reply, &mut scratch),
         Ok(Rewrite::Replace(
             br#"{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
-                .to_vec()
         ))
     );
 
     let array_body = br#"{"rewrite":[18446744073709551617,0.1000000000000000000001]}"#;
     let array_reply = ok(array_body).expect("exact JSON array rewrite reply parses");
     assert_eq!(
-        lower_rewrite(&array_reply),
+        lower_rewrite(&array_reply, &mut scratch),
         Ok(Rewrite::Replace(
-            br#"[18446744073709551617,0.1000000000000000000001]"#.to_vec()
+            br#"[18446744073709551617,0.1000000000000000000001]"#
         ))
     );
 
     let decision_reply = ok(br#"{"order":[2,0]}"#).unwrap();
-    assert_eq!(
-        lower_decision(&decision_reply),
-        Ok(Decision::Prefer(vec![2, 0]))
-    );
+    assert_ranking(&decision_reply, "prefer", &[2, 0]);
     let reject_reply = ok(br#"{"reject":{"status":429,"message":"no"}}"#).unwrap();
     assert_eq!(
         lower_decision(&reject_reply),
@@ -538,6 +564,7 @@ fn duplicate_keys_in_reply_are_refused() {
         br#"{"reject":{"status":403,"status":200,"message":"blocked"}}"#,
         br#"{"order":[0],"order":[]}"#,
         br#"{"rewrite":{"a":1,"a":2}}"#,
+        br#"{"abstain":true,"ignored":[{"a":1,"a":2}]}"#,
     ] {
         let err = ok(dup).unwrap_err();
         assert!(
@@ -558,10 +585,12 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
         lower_decision(&json(r#"{"abstain":true}"#)),
         Ok(Decision::Abstain)
     );
-    assert_eq!(
-        lower_decision(&json(r#"{"abstain":false,"order":[1,0]}"#)),
-        Ok(Decision::Prefer(vec![1, 0]))
+    assert_ranking(
+        &json(r#"{"abstain":false,"order":[1,0]}"#),
+        "prefer",
+        &[1, 0],
     );
+    let mut scratch = SecureVec::new();
     for bad in [
         r#"{"block":true}"#,
         r#"{"deny":true,"reason":"pii"}"#,
@@ -575,7 +604,7 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
             "decision should refuse {bad}"
         );
         assert!(
-            lower_rewrite(&json(bad)).is_err(),
+            lower_rewrite(&json(bad), &mut scratch).is_err(),
             "rewrite should refuse {bad}"
         );
     }
