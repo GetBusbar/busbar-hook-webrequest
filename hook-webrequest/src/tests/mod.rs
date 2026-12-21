@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Unit tests of the plugin's own meaning: the settings and their `migrate`, the projection, the reply rules.
-//! The plugin itself is driven through the conformance suites in `testing/conformance/cases.toml` and the
-//! promise/wire tests in `hook-webrequest-plugin/tests/`.
-
 mod forwarder_tests;
 mod generic_view;
 mod projection_tests;
@@ -17,22 +13,18 @@ use busbar_plugin_sdk::typed::{Fail, Full};
 use crate::projection::{self, Op};
 use crate::reply::Say;
 
-/// `projection::write` over view bytes (core's lent view, in a test).
 pub(crate) fn write(op: Op, bytes: &[u8]) -> Result<busbar_plugin_sdk::secure::SecureVec, Fail> {
     projection::write(op, View::new(bytes)).map(|envelope| envelope.body)
 }
 
-/// The one opinion a test's sink recorded.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Said {
-    /// The verb: abstain, prefer, prioritize, restrict, reject or rewrite.
     pub verb: &'static str,
     pub order: Vec<u32>,
     pub tags: Vec<String>,
     pub status: Option<u16>,
     pub message: String,
     pub body: Vec<u8>,
-    /// How many opinions were given (exactly one).
     pub count: usize,
 }
 
@@ -75,7 +67,6 @@ impl Say for Said {
     }
 }
 
-/// The opinion a decision gives.
 pub(crate) fn said_decision(decision: &crate::reply::Decision<'_>) -> Said {
     let mut said = Said::default();
     crate::reply::decision_answer(&mut said, decision).unwrap();
@@ -83,7 +74,6 @@ pub(crate) fn said_decision(decision: &crate::reply::Decision<'_>) -> Said {
     said
 }
 
-/// The opinion a rewrite gives.
 pub(crate) fn said_rewrite(rewrite: &crate::reply::Rewrite<'_>) -> Said {
     let mut said = Said::default();
     crate::reply::rewrite_answer(&mut said, rewrite).unwrap();

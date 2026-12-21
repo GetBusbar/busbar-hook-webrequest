@@ -1,7 +1,4 @@
-//! Unsafe lock (LR-168, LR-187): `unsafe_code` is forbidden in every package of this workspace
-//! (`[workspace.lints.rust] unsafe_code = "forbid"`, taken by each member with `[lints] workspace = true`)
-//! and in every crate root, including its doctests (`#![forbid(unsafe_code)]` and
-//! `#![doc(test(attr(forbid(unsafe_code))))]`).
+//! Policy check: every workspace package and crate root must forbid `unsafe_code`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +10,6 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
-/// The `key = value` lines of TOML table `[name]`, comments and blank lines dropped.
 fn table(text: &str, name: &str) -> Vec<String> {
     let header = format!("[{name}]");
     let mut rows = Vec::new();

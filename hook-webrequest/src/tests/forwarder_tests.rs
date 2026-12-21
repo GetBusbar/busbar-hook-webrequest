@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The FETCH the forwarder states: its headers (the url's credential rides as the last one), and a failed FETCH
-//! as the hook failing under 7151 with the failure's own status and code.
-
 use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::types::Status;
@@ -13,7 +10,6 @@ use crate::forwarder::{forward_failed, headers};
 use crate::settings::target;
 use crate::FORWARD_FAILED;
 
-/// A url credential goes on the wire as the Authorization header, and only then.
 #[test]
 fn the_url_credential_is_sent_as_the_last_header() {
     let t = target("https://user:pw@h.example/hook").unwrap();
@@ -38,8 +34,6 @@ fn the_url_credential_is_sent_as_the_last_header() {
     );
 }
 
-/// A refused step stays REFUSED and every other failure is FAILED, each with the SDK's code, in this plugin's
-/// words (never the target) and under 7151.
 #[test]
 fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     for (e, status, code) in [
@@ -61,7 +55,6 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
         transport_text(NeedErr::Timeout),
         "webrequest: request failed: error sending request"
     );
-    // A tap's status-only FETCH states no body cap, so its limit failure is not worded as the reply cap.
     assert_eq!(
         tap_transport_text(NeedErr::Limit),
         "webrequest: request failed: a core limit was exceeded"
@@ -72,7 +65,6 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     );
 }
 
-/// C-ERRORS: `docs/diagnostics.json` states exactly the declared error numbers, each under this plugin's stamp name.
 #[test]
 fn diagnostics_json_matches_the_declared_error_numbers() {
     use busbar_plugin_sdk::json::{self, JsonContainerTrait as _, JsonValueTrait as _};
@@ -98,7 +90,6 @@ fn diagnostics_json_matches_the_declared_error_numbers() {
     assert_eq!(numbers, crate::ERRORS);
 }
 
-/// A failed or non-2xx notify call still abstains and logs `NOTIFY_DROPPED` (7152); a 2xx or 3xx logs nothing.
 #[cfg(feature = "golden")]
 #[test]
 fn a_failed_or_non_2xx_notify_emits_notify_dropped() {
@@ -273,7 +264,6 @@ fn a_failed_or_non_2xx_notify_emits_notify_dropped() {
         assert!(logs.is_empty(), "{ok_status}: {logs:?}");
     }
 
-    // `open` forwards each settings warning to the host log as one WARN: a clamp under 7154, an unknown key by name.
     for (bag, error, word) in [
         (
             &br#"{"url":"https://h.example/","timeout_ms":60000}"#[..],

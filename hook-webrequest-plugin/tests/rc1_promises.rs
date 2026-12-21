@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `webrequest` promise: "Forwards each hook op as a POST to a URL you run, and relays the reply verbatim."
-//!
-//! The linked image is driven through its real `on_io` entry (the crossing core makes). The one FETCH Need it states
-//! is answered with the target's reply, and the test reads (a) the Need it stated (a POST of the op's envelope to the
-//! configured URL) and (b) the verdict records it answered, which are the target's reply carried over unchanged.
+//! End-to-end tests driving `on_io` to verify POST forwarding and verdict relay.
 
 use busbar_plugin_sdk::ffi::host::{ChainBufs, Instance, OpenAnswer, OutLease, Resumed, Started};
 use busbar_plugin_sdk::ffi::image::Admitted;
@@ -40,7 +36,6 @@ impl HostCrypto for NoCrypto {
 
 static HOST: Host = host::<NoCrypto>();
 
-/// One NEED_RES record as core's need router writes it for a FETCH answered `status` with `body`.
 fn fetch_answer(status: u64, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
@@ -61,14 +56,12 @@ fn fetch_answer(status: u64, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The record head at `at` (tag u16, reserved u16, body length u32; native-endian).
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     let rec_tag = u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
     let len = u32::from_ne_bytes(bytes.get(at + 4..at + 8)?.try_into().ok()?);
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 
-/// The opinion an answer carries.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Said {
     verb: Option<u32>,
@@ -112,7 +105,6 @@ fn decode(bytes: &[u8]) -> Said {
     said
 }
 
-/// A view with a group and one candidate, as core lends it.
 fn view() -> Vec<u8> {
     let mut v = Reply::new();
     v.put_fact_text(kind::S_GROUP, "g").unwrap();
@@ -136,13 +128,11 @@ fn view() -> Vec<u8> {
     v.as_bytes().to_vec()
 }
 
-/// What one `on_io` call did: the Need it stated (the POST) and the verdict it answered.
 struct Call1 {
     need: Vec<u8>,
     said: Said,
 }
 
-/// Drives one `on_io` at `point` against a target that answers `status` and `body`.
 fn drive(point: u32, status: u64, body: &[u8]) -> Call1 {
     let image = Admitted::linked(&busbar_hook_webrequest::PLUGIN).expect("a linked image");
     let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
@@ -193,7 +183,6 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
-/// The Need is a POST of the op's envelope to the configured URL.
 fn assert_posted(call: &Call1, op_word: &str) {
     assert!(contains(&call.need, "POST"), "the Need is a POST");
     assert!(
@@ -273,8 +262,6 @@ fn promise_webrequest_transform_is_posted_and_a_rewrite_reply_is_relayed() {
     assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN));
 }
 
-/// The notify op is forwarded as a POST too; a tap's answer carries no meaning, so the reply is not relayed (the
-/// hook abstains whatever the target says). See findings: the promise's "relays the reply" does not hold for notify.
 #[test]
 fn promise_webrequest_notify_is_posted_and_never_changes_the_request() {
     let call = drive(kind::POINT_NOTIFY, 200, br#"{"reject":{"message":"no"}}"#);

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plugin's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
-//! image (describe, check, open under valid, legacy-shaped and refused settings, every `on_io` at each point over
-//! typical, empty and malformed views, and each answer the FETCH step can give) was recorded from the image before
-//! its port to the typed interface, and the image must answer exactly it. A changed byte fails here with the
-//! transcript.
+//! Verifies wire-level plugin output against the recorded golden transcript (`wire_golden.txt`).
 
 mod golden;
 
@@ -134,7 +130,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
     for point in [3, 9] {
         out.push((point, json.as_bytes().to_vec()));
     }
-    // Stages, an unknown stage, and a stage-less view.
     for stage in [
         wire::STAGE_CANDIDATE,
         wire::STAGE_ROUTING,
@@ -147,7 +142,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
         v.put_fact(wire::S_ATTEMPT, 1).unwrap();
         out.push((wire::POINT_ROUTE, v.as_bytes().to_vec()));
     }
-    // Duplicate keys: a field, a label.
     let mut twice = Reply::new();
     twice.put_pair(tag::P_FIELD, "k", b"1").unwrap();
     twice.put_pair(tag::P_FIELD, "k", b"2").unwrap();
@@ -159,7 +153,6 @@ fn views() -> Vec<(u32, Vec<u8>)> {
     });
     out.push((wire::POINT_ROUTE, label_twice.as_bytes().to_vec()));
     out.push((wire::POINT_NOTIFY, label_twice.as_bytes().to_vec()));
-    // Malformed views.
     let good = json.as_bytes();
     out.push((wire::POINT_ROUTE, good[..good.len() - 3].to_vec()));
     out.push((wire::POINT_NOTIFY, good[..good.len() - 3].to_vec()));
@@ -281,7 +274,6 @@ fn answers() -> Vec<Vec<u8>> {
 fn the_wire_is_the_recorded_golden() {
     let views = views();
     let calls: Vec<(u32, &[u8])> = views.iter().map(|(p, v)| (*p, v.as_slice())).collect();
-    // The views that reach the FETCH, one per point, under every answer.
     let few: Vec<(u32, &[u8])> = [0, 6, 12].iter().map(|&n| calls[n]).collect();
     let mut wire = String::new();
     for settings in settings() {
