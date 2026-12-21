@@ -7,9 +7,7 @@
 use std::collections::BTreeSet;
 
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::json::{
-    self as sdk_json, JsonContainerTrait as _, JsonValueTrait as _, Value,
-};
+use busbar_plugin_sdk::json::{self as sdk_json, Value};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::hook::OpinionIo;
 use busbar_plugin_sdk::typed::Full;
@@ -116,7 +114,9 @@ fn has_duplicate_keys(value: &Value) -> bool {
 }
 
 fn all_known_reply_keys(members: &sdk_json::Map) -> bool {
-    members.iter().all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k))
+    members
+        .iter()
+        .all(|(k, _)| KNOWN_REPLY_KEYS.contains(&AsRef::<str>::as_ref(k)))
 }
 
 /// Accepts 2xx or 3xx for `notify` taps without following redirects or reading a body.
