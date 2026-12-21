@@ -147,7 +147,7 @@ fn generic_view_stage_names_the_member() {
 
 #[test]
 fn generic_view_rewrite_is_an_opaque_document() {
-    let json = |s: &str| busbar_plugin_sdk::json::parse_typed(s.as_bytes()).unwrap();
+    let json = |s: &str| crate::reply::parse_reply(s.as_bytes()).unwrap();
     let mut scratch = busbar_plugin_sdk::secure::SecureVec::new();
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":{"items":[3]}}"#), &mut scratch),
