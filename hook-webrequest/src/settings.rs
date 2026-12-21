@@ -66,6 +66,7 @@ enum Member {
 
 pub(crate) struct Doc {
     members: Vec<(String, Member)>,
+    repeated: bool,
 }
 
 impl Doc {
@@ -85,23 +86,31 @@ struct Notes {
 
 /// Single-pass settings parser with bounded nesting; adopts `url` directly into `SecureString` without unwiped copies.
 pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
-    let invalid = |e: sdk_json::Error| format!("{ALIAS}: invalid plugin config: {}", e.message());
+    let invalid = |why: &str| format!("{ALIAS}: invalid plugin config: {why}");
     if sdk_json::exceeds_max_depth(bytes, sdk_json::MAX_JSON_DEPTH) {
         return Err(format!(
             "{ALIAS}: invalid plugin config: JSON nesting exceeds {}",
             sdk_json::MAX_JSON_DEPTH
         ));
     }
-    let notes = Notes::default();
-    let mut de = sdk_json::Deserializer::from_slice(bytes);
-    let members = (&mut de)
-        .deserialize_map(DocVisitor(&notes))
-        .map_err(|e| invalid(e.into()))?;
-    de.end().map_err(|e| invalid(e.into()))?;
-    if notes.repeated.get() {
+    let mut arena = SecureVec::zeroed(bytes.len());
+    let doc: Doc =
+        sdk_json::from_slice_borrowed(bytes, &mut arena).map_err(|e| invalid(e.reason()))?;
+    if doc.repeated {
         return Err(repeated_refused());
     }
-    Ok(Doc { members })
+    Ok(doc)
+}
+
+impl<'de> serde::Deserialize<'de> for Doc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let notes = Notes::default();
+        let members = deserializer.deserialize_map(DocVisitor(&notes))?;
+        Ok(Doc {
+            members,
+            repeated: notes.repeated.get(),
+        })
+    }
 }
 
 struct DocVisitor<'a>(&'a Notes);
@@ -256,7 +265,9 @@ impl<'de> Visitor<'de> for Node<'_> {
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        Value::try_from(v).map_err(|_| E::custom("JSON number out of range"))
+        sdk_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("JSON number out of range"))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {

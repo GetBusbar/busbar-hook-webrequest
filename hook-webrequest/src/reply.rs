@@ -7,12 +7,13 @@
 use std::collections::BTreeSet;
 
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::json::{self as sdk_json, Value};
+use busbar_plugin_sdk::json as sdk_json;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::hook::OpinionIo;
 use busbar_plugin_sdk::typed::Full;
 
 use crate::cold;
+pub(crate) use crate::reply_tree::{parse_reply, ReplyValue};
 
 /// Maximum response body size accepted from the hook target (also set as FETCH `max_body`).
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
@@ -58,13 +59,13 @@ impl From<String> for Failure {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Decision<'a> {
     Abstain,
-    Prefer(&'a sdk_json::Array),
-    Prioritize(&'a sdk_json::Array),
+    Prefer(&'a [ReplyValue]),
+    Prioritize(&'a [ReplyValue]),
     Reject {
         status: Option<u16>,
         message: &'a str,
     },
-    Restrict(&'a sdk_json::Array),
+    Restrict(&'a [ReplyValue]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +79,7 @@ pub(crate) enum Rewrite<'a> {
 }
 
 /// Parses a 2xx JSON reply within `MAX_REPLY_BYTES` and `MAX_JSON_DEPTH`, rejecting empty bodies and duplicate keys.
-pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
+pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<ReplyValue, Failure> {
     check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
         return Err(cold::cap_exceeded().into());
@@ -86,10 +87,10 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     if body.is_empty() {
         return Err(cold::empty_reply(status).into());
     }
-    let value: Value = sdk_json::parse(body).map_err(|_| {
-        let too_deep = sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH);
-        cold::invalid_json(body.len(), too_deep)
-    })?;
+    if sdk_json::exceeds_max_depth(body, sdk_json::MAX_JSON_DEPTH) {
+        return Err(cold::invalid_json(body.len(), true).into());
+    }
+    let value = parse_reply(body).map_err(|_| cold::invalid_json(body.len(), false))?;
     if has_duplicate_keys(&value) {
         return Err(cold::malformed("invalid JSON reply: duplicate object key").into());
     }
@@ -97,7 +98,7 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
 }
 
 /// Rejects duplicate keys anywhere in the JSON tree, including ignored subtrees.
-fn has_duplicate_keys(value: &Value) -> bool {
+fn has_duplicate_keys(value: &ReplyValue) -> bool {
     if let Some(items) = value.as_array() {
         return items.iter().any(has_duplicate_keys);
     }
@@ -106,17 +107,17 @@ fn has_duplicate_keys(value: &Value) -> bool {
     };
     let mut seen = BTreeSet::new();
     for (key, member) in members.iter() {
-        if !seen.insert(key) || has_duplicate_keys(member) {
+        if !seen.insert(key.as_str()) || has_duplicate_keys(member) {
             return true;
         }
     }
     false
 }
 
-fn all_known_reply_keys(members: &sdk_json::Map) -> bool {
+fn all_known_reply_keys(members: &[(String, ReplyValue)]) -> bool {
     members
         .iter()
-        .all(|(k, _)| KNOWN_REPLY_KEYS.contains(&AsRef::<str>::as_ref(k)))
+        .all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k.as_str()))
 }
 
 /// Accepts 2xx or 3xx for `notify` taps without following redirects or reading a body.
@@ -133,7 +134,7 @@ fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
 }
 
 /// Extracts an optional `u16` status (core defaults to 403 when absent) and message.
-fn reject_of(r: &Value) -> (Option<u16>, &str) {
+fn reject_of(r: &ReplyValue) -> (Option<u16>, &str) {
     let status = r
         .get("status")
         .and_then(|s| s.as_i64())
@@ -143,12 +144,12 @@ fn reject_of(r: &Value) -> (Option<u16>, &str) {
 }
 
 /// Treats any value other than `null` or `false` as present so malformed refusals fail closed.
-fn verb(v: Option<&Value>) -> Option<&Value> {
+fn verb(v: Option<&ReplyValue>) -> Option<&ReplyValue> {
     v.filter(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
 /// Lowers a decision reply; reject and restrict take precedence and malformed fields fail closed.
-pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
+pub(crate) fn lower_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'static str> {
     let Some(members) = reply.as_object() else {
         return Err(INVALID_REPLY);
     };
@@ -195,7 +196,7 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
 }
 
 /// Output-stage decision lowering: rejects rewrite replies unless `reject` takes precedence.
-pub(crate) fn lower_output_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
+pub(crate) fn lower_output_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'static str> {
     let rewrites =
         verb(reply.get("rewrite")).is_some() || verb(reply.get("rewrite_base64")).is_some();
     if rewrites && verb(reply.get("reject")).is_none() {
@@ -204,11 +205,11 @@ pub(crate) fn lower_output_decision(reply: &Value) -> Result<Decision<'_>, &'sta
     lower_decision(reply)
 }
 
-fn index(v: &Value) -> Option<u32> {
+fn index(v: &ReplyValue) -> Option<u32> {
     v.as_u64().and_then(|i| u32::try_from(i).ok())
 }
 
-fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'static str> {
+fn optional_indices(v: Option<&ReplyValue>) -> Result<Option<&[ReplyValue]>, &'static str> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -218,7 +219,7 @@ fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'sta
         .ok_or(INVALID_DECISION)
 }
 
-fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'static str> {
+fn optional_abstain(reply: &ReplyValue, err: &'static str) -> Result<Option<bool>, &'static str> {
     match reply.get("abstain").filter(|v| !v.is_null()) {
         None => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or(err),
@@ -227,7 +228,7 @@ fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'
 
 /// Lowers a rewrite reply; `reject` takes precedence and malformed rewrites fail closed.
 pub(crate) fn lower_rewrite<'a>(
-    reply: &'a Value,
+    reply: &'a ReplyValue,
     scratch: &'a mut SecureVec,
 ) -> Result<Rewrite<'a>, &'static str> {
     scratch.clear();
