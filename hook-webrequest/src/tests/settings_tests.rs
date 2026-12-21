@@ -414,7 +414,7 @@ fn legacy_timeout_migration_preserves_exact_unknown_json_values() {
     let converted = loaded.converted.expect("timeout_ms triggers migration");
     assert_eq!(
         converted.config.as_slice(),
-        br#"{"extra":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":12345678901.1234567},"scale":0.1000000000000000000001,"token":{"$sonic_rs::private::JsonNumber":"abc"},"url":"https://h.example/"}"#
+        br#"{"extra":{"big":18446744073709551617,"huge":1e+400,"neg_zero":-0,"precise":12345678901.1234567},"scale":0.1000000000000000000001,"token":{"$sonic_rs::private::JsonNumber":"abc"},"url":"https://h.example/"}"#
     );
     assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
 

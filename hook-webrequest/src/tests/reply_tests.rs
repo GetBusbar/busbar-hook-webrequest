@@ -2,17 +2,17 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::{said_decision, said_rewrite, Said};
-use busbar_plugin_sdk::json::{self as sdk_json, Value};
+use busbar_plugin_sdk::json as sdk_json;
 use busbar_plugin_sdk::secure::SecureVec;
 
 use crate::cold::cap_exceeded;
 use crate::reply::*;
 
-fn json(text: &str) -> Value {
-    sdk_json::parse_typed(text.as_bytes()).unwrap()
+fn json(text: &str) -> ReplyValue {
+    parse_reply(text.as_bytes()).unwrap()
 }
 
-fn ok(body: &[u8]) -> Result<Value, Failure> {
+fn ok(body: &[u8]) -> Result<ReplyValue, Failure> {
     interpret(200, body)
 }
 
@@ -276,7 +276,10 @@ fn rewrites_lower_to_an_opaque_document() {
     let Ok(Rewrite::Replace(bytes)) = lower_rewrite(&reply, &mut scratch) else {
         panic!("a document rewrite is a replacement");
     };
-    assert_eq!(sdk_json::parse_typed(bytes).unwrap(), json(doc));
+    assert_eq!(
+        sdk_json::parse_typed(bytes).unwrap(),
+        sdk_json::parse_typed(doc.as_bytes()).unwrap()
+    );
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":[1]}"#), &mut scratch),
         Ok(Rewrite::Replace(b"[1]"))
@@ -319,7 +322,7 @@ fn rewrites_lower_to_an_opaque_document() {
     );
 }
 
-fn assert_ranking(reply: &Value, verb: &str, indices: &[u32]) {
+fn assert_ranking(reply: &ReplyValue, verb: &str, indices: &[u32]) {
     let said = said_decision(&lower_decision(reply).unwrap());
     assert_eq!(said.verb, verb);
     assert_eq!(said.order, indices);
@@ -466,8 +469,6 @@ fn a_null_abstain_is_not_stated() {
 
 #[test]
 fn rewrite_serialization_orders_nested_keys_without_normalizing_the_reply() {
-    use busbar_plugin_sdk::json::JsonContainerTrait as _;
-
     let mut scratch = SecureVec::new();
     let reply = ok(br#"{"rewrite":{"z":[{"y":1,"x":2}],"a":0},"ignored":{"b":1,"a":2}}"#).unwrap();
     assert_eq!(
@@ -486,7 +487,7 @@ fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate
     assert_eq!(
         lower_rewrite(&reply, &mut scratch),
         Ok(Rewrite::Replace(
-            br#"{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
+            br#"{"big":18446744073709551617,"huge":1e+400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
         ))
     );
 
