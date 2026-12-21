@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The dropped-in image: the release cdylib CI builds with the `dropped-in` feature and names in
-//! `BUSBAR_PLUGIN_CDYLIB`. An unset variable or a missing library FAILS here, never skips (CONTRIBUTING.md).
-//!
-//! The image must export `busbar_plugin`, state the former names the linked header states, and carry the stamp
-//! contract the linked header carries (kind, contract numbers, wire fingerprints, kind revision, engine range), so a
-//! header that diverges between the linked rlib the other tests drive and the shipped cdylib fails in this repository.
-//! The export is checked against ELF dynamic symbols or Mach-O external text symbols. The stamp and names
-//! are byte matches. The conformance runner (`testing/conformance/cases.toml`) uses the real loader to check
-//! the header returned by `busbar_plugin` and exercise the image. A test here may not dlopen (`unsafe_code`
-//! is forbidden and busbar-plugin-sdk is the one busbar dependency).
+//! Verifies the release cdylib at `BUSBAR_PLUGIN_CDYLIB` exports `busbar_plugin` and matches the linked header's
+//! former names and stamp contract (without dlopen, since `unsafe_code` is forbidden).
 
 use std::path::PathBuf;
 
 use busbar_plugin_sdk::ffi::header::{STAMP_SIZE, SYMBOL};
 use busbar_plugin_sdk::ffi::image::Admitted;
 
-/// The cdylib `BUSBAR_PLUGIN_CDYLIB` names. Unset, relative or missing panics.
 fn dropped_path() -> PathBuf {
     let path = PathBuf::from(std::env::var_os("BUSBAR_PLUGIN_CDYLIB").expect(
         "BUSBAR_PLUGIN_CDYLIB is unset: CI exports the absolute path of the release cdylib built with `dropped-in`",
@@ -43,7 +34,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Apple's nm lists only defined external names in the code section. Mach-O prefixes C names with `_`.
+/// Lists defined external text symbols via Mach-O `nm` (C symbols are `_`-prefixed).
 #[cfg(target_os = "macos")]
 fn exports_function(symbol: &[u8]) -> bool {
     let output = std::process::Command::new("/usr/bin/nm")
@@ -63,7 +54,7 @@ fn exports_function(symbol: &[u8]) -> bool {
         .any(|name| name.strip_prefix(b"_") == Some(symbol))
 }
 
-/// Only defined, global or weak, default-visibility functions in the ELF dynamic symbol table count.
+/// Matches defined global/weak default-visibility functions in the ELF64 `.dynsym` table.
 #[cfg(not(target_os = "macos"))]
 fn exports_function(symbol: &[u8]) -> bool {
     let image = &dropped_image();
@@ -103,7 +94,6 @@ fn exports_function(symbol: &[u8]) -> bool {
     false
 }
 
-/// The little-endian unsigned integer of `n` bytes at `at`.
 #[cfg(not(target_os = "macos"))]
 fn le(image: &[u8], at: usize, n: usize) -> usize {
     image[at..at + n]
@@ -112,8 +102,7 @@ fn le(image: &[u8], at: usize, n: usize) -> usize {
         .fold(0, |value, &b| (value << 8) | usize::from(b))
 }
 
-/// The stamp words both builds must agree on: magic through `core_abi` (bytes 0..36) and `layout` through
-/// `engine_max` (40..88). `flags` (local-build bit), name, version, target and build id are per-build.
+/// Stamp contract slices (bytes 0..36 and 40..88), excluding per-build flags and metadata.
 fn contract(stamp: &[u8]) -> (&[u8], &[u8]) {
     (&stamp[..36], &stamp[40..88])
 }

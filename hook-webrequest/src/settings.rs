@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settings document, its validation, and this plugin's `migrate` module (IF §47: the plugin's migration is
-//! its `open`; this module is reachable only from `open`, `check` and `settled`).
-//!
-//! The current shape is `{"url": "<http(s) url>"}`. The 1.x shape also carried `timeout_ms`, which is an
-//! operator limit now: `open` moves it to core's `limits.timeout_ms` (CORE_CFG LIMITS, clamped to `[1, 5000]`,
-//! the 1.5.5 range) and returns the bag without it as the canonical CONFIG. A bag without the key is canonical:
-//! nothing is converted and nothing is written back.
+//! Settings parsing, URL/credential validation, and legacy `timeout_ms` migration.
+//! Legacy `timeout_ms` is moved to core `limits.timeout_ms` (clamped to `[1, MAX_TIMEOUT_MS]`).
 
 use base64::Engine as _;
 use busbar_plugin_sdk::codec;
@@ -21,73 +16,59 @@ use std::ops::Range;
 use crate::json;
 use crate::{ALIAS, TIMEOUT_CLAMPED};
 
-/// The upper bound the 1.x `timeout_ms` was clamped to: the engine's reference hook budget.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 5_000;
 
-/// The settings keys this plugin reads. Any other key is ignored (refusing it would break existing documents),
-/// and never silently: `open` logs it.
+/// Recognized settings keys; unknown keys are ignored with a warning for compatibility.
 const KEYS: [&str; 2] = ["url", "timeout_ms"];
 
-/// Where a request goes: the URL as FETCHed (userinfo and fragment removed) and the Basic credential the
-/// userinfo became. Both are wiped when the target drops.
+/// Validated target URL (userinfo and fragment stripped) and optional Basic auth header, both wiped on drop.
 pub(crate) struct Target {
-    /// The URL the FETCH names, and `check` states as its endpoint.
     pub(crate) url: SecureVec,
-    /// `Basic base64(user:pass)`, present for a non-empty username or a non-empty password.
     pub(crate) authorization: Option<SecureVec>,
 }
 
 impl std::fmt::Debug for Target {
-    /// Never the url or the credential: they can carry both.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never format URL or credentials.
         f.write_str("Target { .. }")
     }
 }
 
-/// What `settled` writes back after `open` converted an older bag.
+/// Canonical config and optional core limits fragment produced when migrating a legacy bag.
 #[derive(Debug)]
 pub(crate) struct Converted {
-    /// The canonical bag: every key but `timeout_ms`, in key order. It carries the url, so it is
-    /// guarded as the target is: wiped when it drops, and its debug form shows a length only.
     pub(crate) config: SecureVec,
-    /// The core `limits` fragment the key became (`{"timeout_ms": n}`), `None` for a `null` timeout.
     pub(crate) limits: Option<String>,
 }
 
-/// A line `open` logs: the plugin's error number (0 = none) and its text.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Warning {
     pub(crate) error: u16,
     pub(crate) text: String,
 }
 
-/// One validated settings document.
 pub(crate) struct Loaded {
     pub(crate) target: Target,
     pub(crate) converted: Option<Converted>,
     pub(crate) warnings: Vec<Warning>,
 }
 
-/// The `timeout_ms` as the operator wrote it.
 enum Timeout {
     Absent,
     Null,
     Ms(u64),
 }
 
-/// One settings member: the url (held in guarded text) or any other value.
 enum Member {
     Url(SecureString),
     Other(Value),
 }
 
-/// One settings document, read in a single pass: the members in key order.
 pub(crate) struct Doc {
     members: Vec<(String, Member)>,
 }
 
 impl Doc {
-    /// The url text, when the `url` member is a string.
     #[cfg(test)]
     pub(crate) fn url(&self) -> Option<&SecureString> {
         self.members.iter().find_map(|(key, member)| match member {
@@ -97,15 +78,12 @@ impl Doc {
     }
 }
 
-/// What the pass noticed besides the members.
 #[derive(Default)]
 struct Notes {
-    /// A key was stated twice, at any depth.
     repeated: Cell<bool>,
 }
 
-/// Read `bytes` once into a [`Doc`]: nesting is bounded first, then one deserializer pass builds the members. The url
-/// string is adopted into guarded text as it is decoded, so no unwiped copy of it is made and nothing is reparsed.
+/// Single-pass settings parser with bounded nesting; adopts `url` directly into `SecureString` without unwiped copies.
 pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
     let invalid = |e: sdk_json::Error| format!("{ALIAS}: invalid plugin config: {}", e.message());
     if sdk_json::exceeds_max_depth(bytes, sdk_json::MAX_JSON_DEPTH) {
@@ -120,7 +98,6 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
         .deserialize_map(DocVisitor(&notes))
         .map_err(|e| invalid(e.into()))?;
     de.end().map_err(|e| invalid(e.into()))?;
-    // A key stated twice is refused: the tree keeps one member per key.
     if notes.repeated.get() {
         return Err(repeated_refused());
     }
@@ -154,7 +131,6 @@ impl<'de> Visitor<'de> for DocVisitor<'_> {
     }
 }
 
-/// The `url` member: a string is adopted into guarded text, any other value is kept as the tree reads it.
 struct UrlSeed<'a>(&'a Notes);
 
 impl<'de> DeserializeSeed<'de> for UrlSeed<'_> {
@@ -176,7 +152,7 @@ impl<'de> Visitor<'de> for UrlSeed<'_> {
         Ok(Member::Url(SecureString::from(text)))
     }
 
-    /// A decoded (escaped) string arrives owned: its block is adopted, not copied, and wiped when it drops.
+    // Adopt owned escaped String directly into SecureString so its allocation is wiped on drop.
     fn visit_string<E: de::Error>(self, text: String) -> Result<Member, E> {
         Ok(Member::Url(SecureString::from(text)))
     }
@@ -210,7 +186,7 @@ impl<'de> Visitor<'de> for UrlSeed<'_> {
     }
 }
 
-/// The first key of a map under `use_rawnumber`: sonic-rs's own number token, or an object key.
+/// Distinguishes sonic-rs `use_rawnumber` sentinel keys from normal object keys.
 enum FirstKey {
     Number,
     Text(String),
@@ -250,7 +226,6 @@ impl<'de> Visitor<'de> for FirstKeySeed {
     }
 }
 
-/// Any other value, preserving exact JSON numbers and noting a repeated key in any object.
 struct Node<'a>(&'a Notes);
 
 impl<'de> DeserializeSeed<'de> for Node<'_> {
@@ -330,10 +305,6 @@ impl<'de> Visitor<'de> for Node<'_> {
     }
 }
 
-/// Validate `bytes` (any shape this plugin accepts) and convert an older one.
-///
-/// # Errors
-/// The refusal text, in this plugin's words, never the url.
 pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let text =
         std::str::from_utf8(bytes).map_err(|e| format!("{ALIAS}: invalid plugin config: {e}"))?;
@@ -413,7 +384,6 @@ fn shape_refused() -> String {
     )
 }
 
-/// A key stated twice, at any depth: named as such, never as one of the known settings.
 pub(crate) fn repeated_refused() -> String {
     format!("{ALIAS}: invalid plugin config: an object states the same key more than once")
 }
@@ -422,8 +392,7 @@ fn storage_refused() -> String {
     format!("{ALIAS}: settings storage could not be allocated")
 }
 
-/// `{"k":v,..}` over the kept members, in guarded storage. The url is written straight from its guarded text; another
-/// member's own text still passes through the sdk json writer's String until the shared guarded sink lands.
+/// Serializes kept members into guarded storage, omitting `timeout_ms`.
 fn bag(doc: &Doc) -> Result<SecureVec, String> {
     let mut out = SecureVec::new();
     let mut bag = json::Obj::open(&mut out).map_err(|_| storage_refused())?;
@@ -442,29 +411,18 @@ fn bag(doc: &Doc) -> Result<SecureVec, String> {
     Ok(out)
 }
 
-/// The url text with its userinfo cut out, and where the userinfo stood.
 pub(crate) struct Split {
-    /// The url as written minus `userinfo@`, in guarded storage: the only text a URL parser is given.
     pub(crate) bare: SecureVec,
-    /// The userinfo (`user:password`, as written, still percent-encoded) as a byte range of the text split.
     pub(crate) userinfo: Option<Range<usize>>,
-    /// The whole authority (`userinfo@host:port`) as a byte range of the text split.
     authority: Option<Range<usize>>,
 }
 
-/// Whether `c` is a character the WHATWG parser removes from its input wherever it stands.
+/// Characters stripped anywhere in input by the WHATWG URL parser.
 const fn removed(c: u8) -> bool {
     matches!(c, b'\t' | b'\r' | b'\n')
 }
 
-/// Cut the userinfo out of `raw` by the parser's own authority rules, without building a copy of it: the authority
-/// is what follows the scheme's `:` (for `http`, `https`, `ws`, `wss` and `ftp` after any run of `/` and `\`, for
-/// any other scheme after `//`) up to the first `/`, `\` (special schemes), `?` or `#`, and the userinfo is
-/// everything before the last `@` in it, so an `@` in a password and an IPv6 host need no special case. A text with
-/// no authority comes back whole.
-///
-/// # Errors
-/// Storage for the guarded copy could not be allocated, or the authority carries userinfo without a host.
+/// Extracts userinfo by WHATWG authority rules without allocating an unwiped copy of credentials.
 pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
     let bytes = raw.as_bytes();
     let whole = |authority: Option<Range<usize>>| -> Result<Split, String> {
@@ -474,7 +432,7 @@ pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
             authority,
         })
     };
-    // The parser trims leading C0 controls and spaces, then reads the scheme.
+    // WHATWG trims leading C0 controls and spaces before parsing the scheme.
     let lead = bytes.iter().take_while(|c| **c <= b' ').count();
     let mut scheme = [0u8; 5];
     let mut len = 0usize;
@@ -509,8 +467,7 @@ pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
     );
     let after = colon + 1;
     let start = if special {
-        // Any run of `/` and `\` (with the removed characters between) is skipped; the authority starts after
-        // the last slash of it.
+        // Special schemes skip any run of `/` and `\` (ignoring stripped chars) before the authority.
         let run = bytes[after..]
             .iter()
             .take_while(|c| matches!(c, b'/' | b'\\') || removed(**c))
@@ -554,20 +511,13 @@ pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
     })
 }
 
-/// A url the parser has read, which never held a credential, and where the credential stood in the text as written.
 pub(crate) struct Parsed {
     pub(crate) url: url::Url,
-    /// The userinfo as written, a byte range of the text parsed.
     pub(crate) userinfo: Option<Range<usize>>,
     authority: Option<Range<usize>>,
 }
 
-/// Parse `raw` with the userinfo removed first: the URL parser keeps its own copy of every part it reads, and that
-/// copy is never wiped, so it is only ever given the url without the credential. A url that still holds an `@` after
-/// the userinfo is cut is ambiguous and refused before any parser reads it.
-///
-/// # Errors
-/// The refusal text, which echoes nothing of the url but its scheme.
+/// Strips userinfo before invoking `url::Url::parse` so the parser never holds an unwiped credential copy.
 pub(crate) fn parsed(raw: &str) -> Result<Parsed, String> {
     let split = split_userinfo(raw)?;
     let bare = std::str::from_utf8(&split.bare)
@@ -584,12 +534,7 @@ pub(crate) fn parsed(raw: &str) -> Result<Parsed, String> {
     })
 }
 
-/// The target for the operator's url text: syntax, scheme, credential ambiguity and the Basic credential.
-/// Where the URL may point (loopback, private, metadata hosts; plaintext) is core's judgement of the endpoint
-/// `check` states, never this plugin's.
-///
-/// # Errors
-/// The refusal text, which echoes nothing of the url but its scheme.
+/// Validates syntax, scheme, and credentials; egress policy is enforced by core via `check`.
 pub(crate) fn target(raw: &str) -> Result<Target, String> {
     if raw.trim().is_empty() {
         return Err(format!("{ALIAS}: settings.url is required"));
@@ -620,13 +565,12 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
                 "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
             ));
         }
-        // The parser drops a raw tab, CR or LF wherever it stands: one in the authority is no credential's.
+        // Reject raw tab/CR/LF in authority because WHATWG silently strips them from credentials.
         if authority.is_some_and(|range| raw[range].contains(['\t', '\r', '\n'])) {
             return Err(control_refused());
         }
         authorization = basic_authorization(info)?;
     }
-    // The FETCH carries the credential as a header, never in the URL, and the fragment never goes on the wire.
     url.set_fragment(None);
     Ok(Target {
         url: SecureVec::from(url.as_str().as_bytes()),
@@ -638,7 +582,7 @@ fn control_refused() -> String {
     format!("{ALIAS}: settings.url userinfo holds a control character, which Basic authorization cannot carry (RFC 7617)")
 }
 
-/// Whether `user` holds an encoded `:` (`%3a` in any case, the parser's removed characters aside).
+/// Detects percent-encoded `:` (`%3a`) in the username, ignoring WHATWG-stripped characters.
 fn encoded_colon(user: &str) -> bool {
     let mut window = [0u8; 3];
     user.bytes().filter(|c| !removed(*c)).any(|c| {
@@ -647,14 +591,12 @@ fn encoded_colon(user: &str) -> bool {
     })
 }
 
-/// `Basic base64(user:pass)` from the percent-decoded UTF-8 userinfo as written; a header for a non-empty username
-/// or a non-empty password. Every intermediate is guarded storage.
+/// Encodes percent-decoded UTF-8 userinfo as `Basic base64(user:pass)` in guarded storage.
 fn basic_authorization(info: &str) -> Result<Option<SecureVec>, String> {
     let (user, pass) = info.split_once(':').unwrap_or((info, ""));
     if user.is_empty() && pass.is_empty() {
         return Ok(None);
     }
-    // Decode into guarded storage: the sdk's decoder returns wiped buffers, and the pair is one guarded block.
     let user = codec::percent_decode_lossy(user.as_bytes(), false);
     let pass = codec::percent_decode_lossy(pass.as_bytes(), false);
     std::str::from_utf8(&user)
@@ -676,7 +618,7 @@ fn basic_authorization(info: &str) -> Result<Option<SecureVec>, String> {
         .ok_or_else(storage_refused)?;
     let mut header = SecureVec::with_capacity(header_len).map_err(|_| storage_refused())?;
     header.extend(BASIC_PREFIX).map_err(|_| storage_refused())?;
-    // The base64 encoder borrows initialized guarded bytes and never produces an owned String.
+    // Encode directly into guarded storage to avoid an unwiped intermediate String.
     header
         .read_into(encoded_len, busbar_plugin_sdk::secure::Tail::Wipe, |tail| {
             base64::engine::general_purpose::STANDARD
@@ -688,10 +630,7 @@ fn basic_authorization(info: &str) -> Result<Option<SecureVec>, String> {
     Ok(Some(header))
 }
 
-/// The ambiguous-URL refusal: an `@` after the host (`https://tok/en@hooks.example/x`), a credential holding an
-/// unescaped `/`, `?` or `#`, which a parser reads as host `tok` and a path, so the credential would be dialled as
-/// a host. An `@` meant for the path is written `%40`. A url with no authority that holds an `@` is refused the
-/// same way. Echoes nothing of the text but its scheme.
+/// Refuses URLs with `@` after the host (e.g. unescaped `/`, `?`, `#` in credentials) without echoing secrets.
 fn ambiguous(raw: &str, split: &Split) -> String {
     format!(
         "{ALIAS}: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '{}'); write an '@' meant for the path as %40",
@@ -699,8 +638,7 @@ fn ambiguous(raw: &str, split: &Split) -> String {
     )
 }
 
-/// Whether the host and port of the authority are well formed, so a parser would have read the url (the refusal
-/// words differ by it). Judged on the text as written, so no parser holds a copy of what may be a credential.
+/// Checks host:port syntax on raw input without passing potential credentials to a URL parser.
 fn host_port_reads(raw: &str, split: &Split) -> bool {
     let Some(authority) = &split.authority else {
         return true;
@@ -736,8 +674,7 @@ fn host_port_reads(raw: &str, split: &Split) -> bool {
         && (port.is_empty() || port.parse::<u16>().is_ok())
 }
 
-/// The scheme `raw` starts with when it is `http` or `https`, as `scheme://***` (parsed) or `scheme:***`;
-/// `***` otherwise (a schemeless `admin:secret@host` parses with scheme `admin`, which is credential).
+/// Echoes only `http`/`https` schemes; masks all others so schemeless `user:pass@host` never leaks `user`.
 fn scheme_echo(raw: &str, parsed: bool) -> &'static str {
     let scheme = raw.split_once(':').map_or("", |(scheme, _)| scheme);
     if scheme.eq_ignore_ascii_case("http") {

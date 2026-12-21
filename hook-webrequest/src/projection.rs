@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The projection: the view's records forwarded as JSON, generically (IF §8.4; OP-H3). The hook knows only the
-//! hook kind's view: the member group, the declared projection fields and the typed content document (both
-//! opaque here), the candidates (member, providers-library entry, tags, labels, cost
-//! terms and live signals), the budget buckets, the caller and the stage. It names no plane and reads no plane's
-//! request format.
-//!
-//! The envelope's keys are written in byte order with `op` last, and an optional member is present exactly when
-//! its record or presence bit is. [`View`] reads the records; [`write`] writes the JSON.
-//!
-//! An output gate receives a `decide` envelope with `stage.at` set to `"output"`.
-//! As on input, `request.content_type` names the plane's document type. JSON travels
-//! verbatim in `request.content` and other bytes travel in `request.content_base64`.
+//! Projects generic hook views into JSON envelopes (`decide`, `transform`, `notify`) with keys in byte order
+//! and `op` last. JSON content travels verbatim; non-JSON content travels base64-encoded.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -26,19 +16,14 @@ use busbar_plugin_sdk::typed::{failed, Fail, Full};
 use crate::cold;
 use crate::json::{self, array, Obj};
 
-/// Which decision point the projection is for: the `op` the envelope carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
-    /// POINT_ROUTE.
     Decide,
-    /// POINT_REWRITE.
     Transform,
-    /// POINT_NOTIFY.
     Notify,
 }
 
 impl Op {
-    /// The op of a decision point, `None` for a point this hook does not serve.
     pub(crate) fn of(point: Point) -> Option<Op> {
         match point {
             Point::ROUTE => Some(Op::Decide),
@@ -48,7 +33,6 @@ impl Op {
         }
     }
 
-    /// The word the envelope's `op` member carries.
     const fn word(self) -> &'static str {
         match self {
             Op::Decide => "decide",
@@ -58,14 +42,12 @@ impl Op {
     }
 }
 
-/// One term of a candidate's cost recipe: its class, its price (`None` when unpriced) and its units.
 struct Cost<'a> {
     class: &'a str,
     price_per_unit: Option<f64>,
     expected_units: f64,
 }
 
-/// One routing candidate: its signals and its nested parts.
 struct Candidate<'a> {
     index: u32,
     latency_ms: Option<u64>,
@@ -77,12 +59,10 @@ struct Candidate<'a> {
     provider: &'a str,
     tier: Option<&'a str>,
     tags: Vec<&'a str>,
-    /// The member's opaque tags as key/value pairs, keys in byte order (a key stated twice is refused).
     labels: BTreeMap<&'a str, &'a str>,
     costs: Vec<Cost<'a>>,
 }
 
-/// One budget bucket: its signals and its nested texts.
 struct Bucket<'a> {
     remaining_micros: i64,
     spend_micros_at_current_rate: Option<i64>,
@@ -92,16 +72,13 @@ struct Bucket<'a> {
     group: Option<&'a str>,
 }
 
-/// The view's records, read once. Text is borrowed from the view for the call. A tap (`Op::Notify`) keeps no
-/// candidates, no budget and no user.
 #[derive(Default)]
 struct View<'a> {
     tap: bool,
-    /// Input length for estimating output capacity, excluding record bodies omitted from the projection.
+    /// Estimated projected input bytes, excluding records omitted from the envelope.
     projected_input_len: usize,
     group: Option<&'a str>,
     content_type: Option<&'a str>,
-    /// The plane's projection fields, keys in byte order (a key stated twice is refused).
     fields: BTreeMap<&'a str, &'a str>,
     content: Option<&'a [u8]>,
     budget_remaining: Option<i64>,
@@ -119,8 +96,7 @@ struct View<'a> {
     buckets: Vec<Bucket<'a>>,
 }
 
-/// Why a view cannot be projected: an item that does not read, or a key stated twice (two values for one JSON
-/// member would let the target and core read different requests).
+/// View decoding error or duplicate map key (which would produce ambiguous JSON).
 enum Bad {
     Item(Malformed),
     Twice(&'static str),
@@ -143,7 +119,6 @@ impl From<Bad> for Fail {
     }
 }
 
-/// Insert `key` once; a second value for it is the view's fault.
 fn once<'a>(
     map: &mut BTreeMap<&'a str, &'a str>,
     (key, value): (&'a str, &'a str),
@@ -156,8 +131,7 @@ fn once<'a>(
 }
 
 impl<'a> View<'a> {
-    /// Read `view`, the one core built. An item this reader does not know is skipped (a signal key of another
-    /// consumer, a part the grant withheld); a malformed item is the view's fault, in a tap too.
+    /// Decodes `view` once; unknown items are skipped, malformed items fail even for taps.
     fn read(view: Lent<'a>, tap: bool) -> Result<Self, Bad> {
         let mut read = View {
             tap,
@@ -200,7 +174,7 @@ impl<'a> View<'a> {
 
     fn fact(&mut self, signal: Signal, value: u64) {
         match signal {
-            // The wire carries an i64 in the u64 a FACT holds.
+            // Wire FACT carries signed micro-units bit-packed as u64.
             Signal::BUDGET_REMAINING_MICROS if !self.tap => {
                 self.budget_remaining = Some(value as i64);
             }
@@ -293,7 +267,7 @@ fn bucket<'a>(
     Ok(b)
 }
 
-/// An impossible first byte rules out JSON without handing the entire content to the DOM parser.
+/// Fast-reject bytes that cannot start a JSON value before invoking the full parser.
 fn is_json_content(content: &[u8]) -> bool {
     match content.first() {
         Some(b'{' | b'[' | b'"' | b'-' | b't' | b'f' | b'n')
@@ -303,25 +277,16 @@ fn is_json_content(content: &[u8]) -> bool {
     }
 }
 
-/// A written op envelope.
 pub(crate) struct Envelope {
-    /// The JSON body the FETCH posts.
     pub(crate) body: SecureVec,
-    /// The view is an output gate's (`stage.at` is `"output"`).
     pub(crate) output: bool,
 }
 
-/// The op envelope for `op` over the view `bytes`: `{"candidates":[..],"context":{..},"request":{..},
-/// "stage"?:{..},"op":".."}`. A tap (`Op::Notify`) carries no candidates, no budget and no user.
-///
-/// # Errors
-/// The view is malformed or states one key twice (core's fault).
+/// Serializes `view` into a guarded JSON envelope; omits candidates, budgets, and user for `Op::Notify`.
 pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<Envelope, Fail> {
     let view = View::read(view, op == Op::Notify)?;
-    // A content document that is JSON travels as JSON; any other content travels as base64 text. The hook
-    // never reads it: it is the plane's document, of the plane's declared type.
     let json_content = view.content.filter(|content| is_json_content(content));
-    // Verbatim JSON needs no expansion allowance. Keep the existing headroom for base64 and record metadata.
+    // Verbatim JSON needs no base64 expansion headroom.
     let verbatim_len = json_content.map_or(0, <[u8]>::len);
     let room = view
         .projected_input_len
@@ -345,13 +310,10 @@ pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<Envelope, Fail> {
     env.with("request", |out| {
         request_json(out, &view, json_content.is_some())
     })?;
-    // The stage object exists exactly for a stage this image names (STAGE_CANDIDATE, STAGE_ROUTING,
-    // STAGE_RESPONSE, STAGE_OUTPUT). The host never sends an image a stage its hook version lacks, so the absent arm is
-    // unreachable by contract; it writes no `stage` member rather than a guessed word.
+    // Omit `stage` when the stage constant is unknown rather than emitting a placeholder.
     if let Some(at) = view.stage.and_then(stage_word) {
         env.with("stage", |out| stage_json(out, &view, at))?;
     }
-    // `op` goes last, after the sorted members.
     env.str("op", op.word())?;
     env.close()?;
     Ok(Envelope {
@@ -360,7 +322,6 @@ pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<Envelope, Fail> {
     })
 }
 
-/// A key → text object, keys in byte order.
 fn pairs_json(out: &mut SecureVec, pairs: &BTreeMap<&str, &str>) -> Result<(), Full> {
     let mut o = Obj::open(out)?;
     for (key, value) in pairs {
@@ -373,7 +334,7 @@ fn cost_json(out: &mut SecureVec, c: &Cost<'_>) -> Result<(), Full> {
     let mut o = Obj::open(out)?;
     o.str("class", c.class)?;
     o.float("expected_units", c.expected_units)?;
-    // An unpriced term has no price (never zero): `null`.
+    // Unpriced terms serialize as null, never 0.
     match c.price_per_unit {
         None => o.with("price_per_unit", |out| {
             out.write_all(b"null").map_err(|_| Full)
@@ -433,7 +394,6 @@ fn bucket_json(out: &mut SecureVec, b: &Bucket<'_>) -> Result<(), Full> {
     o.close()
 }
 
-/// The content document as base64 text, encoded straight into the guarded body.
 fn base64_json(out: &mut SecureVec, content: &[u8]) -> Result<(), Full> {
     use base64::Engine as _;
     let len = base64::encoded_len(content.len(), true).ok_or(Full)?;
@@ -482,7 +442,6 @@ fn request_json(out: &mut SecureVec, v: &View<'_>, json_content: bool) -> Result
     o.close()
 }
 
-/// The projection's word for an operator stage (`stage.at`), each named by its constant.
 fn stage_word(stage: u64) -> Option<&'static str> {
     match stage {
         stage::CANDIDATE => Some("candidate"),

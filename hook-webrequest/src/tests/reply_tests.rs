@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The reply rules: the status rule, the caps, and what the target's JSON means as a verdict.
-
 use super::{said_decision, said_rewrite, Said};
 use busbar_plugin_sdk::json::{self as sdk_json, Value};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -58,8 +56,6 @@ fn error_statuses_are_failures_and_redirects_are_not_followed() {
     assert!(interpret(99, b"{}").is_err());
 }
 
-/// Every error status is worded as the `http` crate words it, which is what 1.5.5 printed: this plugin carries
-/// the phrases itself and ships without that crate.
 #[test]
 fn every_error_status_is_worded_as_the_http_crate_words_it() {
     for code in 400..600 {
@@ -117,7 +113,6 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         (said.verb, said.tags),
         ("restrict", vec!["a".to_owned(), "b".to_owned()])
     );
-    // A reject takes precedence over everything, and an out-of-range status is no status.
     assert_eq!(
         lower_decision(&json(
             r#"{"reject":{"status":429,"message":"no"},"order":[0]}"#
@@ -134,17 +129,14 @@ fn decisions_lower_as_1_5_5_lowered_them() {
             message: ""
         })
     );
-    // Explicit false or null is no verb.
     assert_eq!(
         lower_decision(&json(r#"{"reject":false,"restrict":null}"#)),
         Ok(Decision::Abstain)
     );
-    // With well-formed fields, an abstention wins over both order verbs.
     assert_eq!(
         lower_decision(&json(r#"{"abstain":true,"order":[0],"prioritize":[1]}"#)),
         Ok(Decision::Abstain)
     );
-    // A valid restrict wins before order, prioritize and abstain, which then go unchecked.
     for text in [
         r#"{"restrict":{"tags_any":["eu"]},"abstain":true}"#,
         r#"{"restrict":{"tags_any":["eu"]},"order":[1,0]}"#,
@@ -163,7 +155,6 @@ fn decisions_lower_as_1_5_5_lowered_them() {
         r#"{"order":[-1]}"#,
         r#"{"order":[0],"prioritize":[1]}"#,
         r#"{"abstain":1}"#,
-        // An abstention does not excuse a malformed order or prioritize field.
         r#"{"abstain":true,"order":"x"}"#,
         r#"{"abstain":true,"prioritize":[-1]}"#,
         r#"{"abstain":true,"order":[0],"prioritize":"x"}"#,
@@ -175,7 +166,6 @@ fn decisions_lower_as_1_5_5_lowered_them() {
     }
 }
 
-/// A reject wins over every other verb at both ops, and malformed reject details are still a reject.
 #[test]
 fn a_reject_wins_over_every_verb_whatever_its_details() {
     let mut scratch = SecureVec::new();
@@ -227,8 +217,6 @@ fn a_reject_wins_over_every_verb_whatever_its_details() {
     }
 }
 
-/// At the output stage a rewrite cannot be relayed: unless a reject wins it fails, never an abstain (which core
-/// would take as release). At other stages the routing-stage lowering (the golden's abstain) is unchanged.
 #[test]
 fn an_output_gate_rewrite_fails_instead_of_abstaining() {
     for text in [
@@ -283,7 +271,6 @@ fn rewrites_lower_to_an_opaque_document() {
         ),
         Ok(Rewrite::Abstain)
     );
-    // A 1.5.5 target's document passes through as the same JSON document it sent; the plane judges it.
     let doc = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
     let reply = json(&format!(r#"{{"rewrite":{doc}}}"#));
     let Ok(Rewrite::Replace(bytes)) = lower_rewrite(&reply, &mut scratch) else {
@@ -315,7 +302,6 @@ fn rewrites_lower_to_an_opaque_document() {
     ] {
         assert!(lower_rewrite(&json(bad), &mut scratch).is_err(), "{bad}");
     }
-    // A malformed transform reply is worded as a rewrite reply, never as a decision's order field.
     for bad in [
         r#"{"abstain":"yes"}"#,
         r#"{"abstain":false}"#,
@@ -382,7 +368,6 @@ fn answers_carry_the_verdict_and_its_data() {
     );
 }
 
-/// Only an error status is a backend status: a count of bytes in the failure's words is not one.
 #[test]
 fn only_an_error_status_states_a_backend_status() {
     use busbar_plugin_sdk::fail::fact::FACT_BACKEND_STATUS;
@@ -401,7 +386,6 @@ fn only_an_error_status_states_a_backend_status() {
     }
 }
 
-/// Only 2xx carries a reply and only 2xx/3xx delivers a tap: 1xx, 600-999 and a number that is no status fail.
 #[test]
 fn the_status_rule_holds_at_its_edges() {
     for code in [200, 299] {
@@ -423,7 +407,6 @@ fn the_status_rule_holds_at_its_edges() {
     );
 }
 
-/// A reply of exactly the cap and exactly the depth limit is read; one byte or one level more is refused.
 #[test]
 fn the_body_cap_and_the_depth_guard_admit_their_limit() {
     let at_cap = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_REPLY_BYTES - 8));
@@ -457,14 +440,12 @@ fn the_body_cap_and_the_depth_guard_admit_their_limit() {
         .contains("invalid JSON reply"));
 }
 
-/// Inside a string an escaped quote does not end it and an escaped backslash does not escape the closing quote.
 #[test]
 fn the_depth_scan_reads_string_escapes() {
     assert!(!sdk_json::exceeds_max_depth(br#"["a\"[[[[", "\\"]"#, 2));
     assert!(sdk_json::exceeds_max_depth(br#"["\\", [[1]]]"#, 2));
 }
 
-/// `"abstain": null` is not stated, as every other optional member's null is.
 #[test]
 fn a_null_abstain_is_not_stated() {
     assert_eq!(
@@ -497,8 +478,6 @@ fn rewrite_serialization_orders_nested_keys_without_normalizing_the_reply() {
     assert_eq!(ignored.iter().next().unwrap().0, "b");
 }
 
-/// An opaque rewrite preserves exact JSON numbers (above u64, high-precision decimals, `-0`, and
-/// numbers beyond f64) while typed decision/reject fields still apply their typed checks.
 #[test]
 fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate() {
     let mut scratch = SecureVec::new();
@@ -554,8 +533,6 @@ fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate
     }
 }
 
-/// Duplicate keys in a reply are refused before lowering so a trailing key cannot overwrite an
-/// expressed rejection or restriction into an abstention.
 #[test]
 fn duplicate_keys_in_reply_are_refused() {
     for dup in [
@@ -576,8 +553,6 @@ fn duplicate_keys_in_reply_are_refused() {
     }
 }
 
-/// Non-empty replies containing only unrecognized keys or `abstain: false` with no verdict fail
-/// instead of silently becoming an abstention; `{}` and `{"abstain":true}` remain abstentions.
 #[test]
 fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
     assert_eq!(lower_decision(&json("{}")), Ok(Decision::Abstain));
@@ -608,7 +583,6 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
             "rewrite should refuse {bad}"
         );
     }
-    // Each refusal names its own cause: an unknown field is not worded as a bad order or abstain field.
     assert_eq!(
         lower_decision(&json(r#"{"verdict":"reject"}"#)),
         Err(UNKNOWN_DECISION_FIELD)

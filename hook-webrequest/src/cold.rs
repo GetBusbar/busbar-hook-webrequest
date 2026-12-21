@@ -62,8 +62,7 @@ pub(crate) fn status_failure(status: u16) -> Failure {
     }
 }
 
-/// The failure for an error status (4xx/5xx), worded without the URL and with the canonical reason phrase (the
-/// FETCH answer carries none).
+/// Formats 4xx/5xx errors with canonical reason phrases without echoing the target URL.
 #[cold]
 fn error_status(code: u16) -> String {
     let class = if code < 500 { "client" } else { "server" };
@@ -71,13 +70,12 @@ fn error_status(code: u16) -> String {
     format!("{ALIAS}: target returned an error status: HTTP status {class} error ({code} {phrase})")
 }
 
-/// The failure for a body past [`MAX_REPLY_BYTES`].
 #[cold]
 pub(crate) fn cap_exceeded() -> String {
     format!("{ALIAS}: response exceeded {MAX_REPLY_BYTES} byte cap")
 }
 
-/// The text a transport failure is worded in: a fixed prefix, never the target.
+/// Formats transport errors with a fixed prefix so target details are never leaked.
 #[cold]
 pub(crate) fn transport_text(e: NeedErr) -> String {
     match e {
@@ -86,7 +84,7 @@ pub(crate) fn transport_text(e: NeedErr) -> String {
     }
 }
 
-/// A tap's transport failure: its status-only FETCH states no body cap, so a limit is core's, not the reply cap.
+/// Tap FETCHes are status-only (no reply cap), so `Limit` indicates a core limit.
 #[cold]
 pub(crate) fn tap_transport_text(e: NeedErr) -> String {
     match e {

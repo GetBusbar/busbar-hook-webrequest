@@ -1,8 +1,7 @@
-//! Dependency policy (Aikido 66266449): no lockfile of this repository may resolve
-//! `pin-project-lite` below 0.2.19.
+//! Policy check: lockfiles must resolve `pin-project-lite` to 0.2.19 or newer.
 
 fn meets_minimum(version: &str) -> bool {
-    // Cargo supplies valid SemVer. Build metadata has no precedence, even if it contains a hyphen.
+    // SemVer build metadata has no precedence, even if it contains a hyphen.
     let version = version.split_once('+').map_or(version, |(v, _)| v);
     let (core, stable) = version
         .split_once('-')
