@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The reply rules: the status rule, the body cap, the nesting-depth guard, what the target's JSON means (the
-//! 1.5.5 reply lowering, which busbar's SDK did and a plugin does now), and the hook records it becomes.
-//!
-//! The reply is the operator's service's answer: `{"reject": {..}}`, `{"restrict": {"tags_any": [..]}}`,
-//! `{"order": [..]}`, `{"prioritize": [..]}`, `{"abstain": true}` or `{}` at a decision point, and
-//! `{"rewrite": <document>}` (a JSON object or array) or `{"rewrite_base64": "<base64>"}` at a rewrite point: the
-//! replacement content document, opaque to this hook, which core hands to the plane that declared its type. A
-//! reject or restrict always takes precedence.
+//! Validates HTTP replies from the hook target and lowers JSON verdicts into hook opinions.
+//! Reject and restrict take precedence; malformed or ambiguous replies fail closed.
 
 use std::collections::BTreeSet;
 
@@ -22,8 +16,7 @@ use busbar_plugin_sdk::typed::Full;
 
 use crate::cold;
 
-/// Maximum reply body accepted from the target, in bytes: the reply is a small ranking or verdict object, so a
-/// body past this is a hostile or buggy target. The FETCH states it as its `max_body`.
+/// Maximum response body size accepted from the hook target (also set as FETCH `max_body`).
 pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 const INVALID_REPLY: &str = "hook reply must be a JSON object";
@@ -39,8 +32,7 @@ const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any arra
 const INVALID_REWRITE: &str =
     "hook rewrite must be a JSON object or array, or rewrite_base64 a base64 string, not both";
 
-/// Top-level keys recognized across decision and rewrite replies. Any other key on a reply that
-/// expresses no active verdict fails the call instead of silently becoming an abstention.
+/// Top-level keys recognized in replies; unknown keys without an active verdict fail closed.
 const KNOWN_REPLY_KEYS: &[&str] = &[
     "reject",
     "restrict",
@@ -51,12 +43,11 @@ const KNOWN_REPLY_KEYS: &[&str] = &[
     "rewrite_base64",
 ];
 
-/// Why a target's answer is no usable reply.
 #[derive(Debug)]
 pub(crate) struct Failure {
-    /// The words, in this plugin's own, never the url.
+    /// Diagnostic message without echoing the target URL.
     pub(crate) text: String,
-    /// The error status (4xx or 5xx) the target answered, when that is why: the Fail's backend-status fact.
+    /// Upstream 4xx/5xx status code, if the failure came from an error response.
     pub(crate) status: Option<u16>,
 }
 
@@ -66,46 +57,29 @@ impl From<String> for Failure {
     }
 }
 
-/// What a decision point's reply means. Its text and rankings borrow from the parsed reply.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Decision<'a> {
-    /// No opinion.
     Abstain,
-    /// Prefer this order of candidate indices (an empty order is an abstain).
     Prefer(&'a sdk_json::Array),
-    /// Prefer an unordered set (an empty set is an abstain).
     Prioritize(&'a sdk_json::Array),
-    /// Refuse the request. `status` is the hook's own opinion, `None` when it stated none that fits.
     Reject {
         status: Option<u16>,
         message: &'a str,
     },
-    /// Narrow to the candidates carrying any of these tags.
     Restrict(&'a sdk_json::Array),
 }
 
-/// What a rewrite point's reply means. Its text and bytes are borrowed from the parsed reply or scratch buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Rewrite<'a> {
-    /// No change.
     Abstain,
-    /// Rewrite the request: the replacement content document's bytes, opaque here.
     Replace(&'a [u8]),
-    /// Refuse the request.
     Reject {
         status: Option<u16>,
         message: &'a str,
     },
 }
 
-/// The body of a 2xx answer to a decision or rewrite op, parsed.
-///
-/// Only a 2xx response carries a reply. Redirects are never followed; every other final status fails the call so
-/// the host applies `on_error`. An EMPTY body is a failure whatever the status, a `204` included: an abstain is a
-/// deliberate `{}` or `{"abstain":true}`, never a missing body. A body that is not JSON (or is too deep) fails.
-///
-/// # Errors
-/// The failure text.
+/// Parses a 2xx JSON reply within `MAX_REPLY_BYTES` and `MAX_JSON_DEPTH`, rejecting empty bodies and duplicate keys.
 pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     check_status(status, false)?;
     if body.len() > MAX_REPLY_BYTES {
@@ -124,7 +98,7 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<Value, Failure> {
     Ok(value)
 }
 
-/// Check the original members of every object, including subtrees ignored by the verdict.
+/// Rejects duplicate keys anywhere in the JSON tree, including ignored subtrees.
 fn has_duplicate_keys(value: &Value) -> bool {
     if let Some(items) = value.as_array() {
         return items.iter().any(has_duplicate_keys);
@@ -145,11 +119,7 @@ fn all_known_reply_keys(members: &sdk_json::Map) -> bool {
     members.iter().all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k))
 }
 
-/// Whether a `notify` was delivered: a 2xx or 3xx answer acknowledges delivery without following a redirect or
-/// reading the body. A tap's answer carries no meaning, so a `204` is no warning.
-///
-/// # Errors
-/// The failure text for any other final status.
+/// Accepts 2xx or 3xx for `notify` taps without following redirects or reading a body.
 pub(crate) fn delivered(status: u16) -> Result<(), Failure> {
     check_status(status, true)
 }
@@ -162,7 +132,7 @@ fn check_status(status: u16, accept_redirect: bool) -> Result<(), Failure> {
     }
 }
 
-/// A reject's status as the hook stated it: an integer that fits a `u16`, else none (core then answers 403).
+/// Extracts an optional `u16` status (core defaults to 403 when absent) and message.
 fn reject_of(r: &Value) -> (Option<u16>, &str) {
     let status = r
         .get("status")
@@ -172,17 +142,12 @@ fn reject_of(r: &Value) -> (Option<u16>, &str) {
     (status, message)
 }
 
-/// A present reply verb: anything but explicit false or null. Refusal verbs stay conservative: malformed details
-/// cannot turn an expressed refusal into permission.
+/// Treats any value other than `null` or `false` as present so malformed refusals fail closed.
 fn verb(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !v.is_null() && v.as_bool() != Some(false))
 }
 
-/// Read a decision reply. Malformed decision fields fail the call so the configured failure policy applies; a
-/// reject or restrict always takes precedence.
-///
-/// # Errors
-/// The failure text.
+/// Lowers a decision reply; reject and restrict take precedence and malformed fields fail closed.
 pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
     let Some(members) = reply.as_object() else {
         return Err(INVALID_REPLY);
@@ -195,7 +160,7 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
         let Some(tags) = r.get("tags_any").and_then(|t| t.as_array()) else {
             return Err(INVALID_RESTRICTION);
         };
-        // A NUL is the wire's tag separator: a tag holding one would split into two on the host.
+        // NUL is the wire tag separator; reject tags containing it to prevent splitting on the host.
         if tags
             .iter()
             .any(|tag| tag.as_str().is_none_or(|t| t.contains('\0')))
@@ -229,11 +194,7 @@ pub(crate) fn lower_decision(reply: &Value) -> Result<Decision<'_>, &'static str
     Ok(Decision::Abstain)
 }
 
-/// Read a decision reply at the output stage. A rewrite cannot be relayed there, so unless a reject wins it
-/// fails the call instead of lowering to an abstain, which core would take as release.
-///
-/// # Errors
-/// The failure text.
+/// Output-stage decision lowering: rejects rewrite replies unless `reject` takes precedence.
 pub(crate) fn lower_output_decision(reply: &Value) -> Result<Decision<'_>, &'static str> {
     let rewrites =
         verb(reply.get("rewrite")).is_some() || verb(reply.get("rewrite_base64")).is_some();
@@ -243,13 +204,10 @@ pub(crate) fn lower_output_decision(reply: &Value) -> Result<Decision<'_>, &'sta
     lower_decision(reply)
 }
 
-/// One candidate index: a non-negative integer that fits a `u32`.
 fn index(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|i| u32::try_from(i).ok())
 }
 
-/// `Some(array)` for an array of candidate indices, `None` for an absent or null member, an error for anything
-/// else. Validate both fields before abstention, then stream only the chosen array to the sink.
 fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'static str> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -260,7 +218,6 @@ fn optional_indices(v: Option<&Value>) -> Result<Option<&sdk_json::Array>, &'sta
         .ok_or(INVALID_DECISION)
 }
 
-/// `Some(flag)` for a boolean `abstain` member, `None` for an absent or null one, `err` for anything else.
 fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'static str> {
     match reply.get("abstain").filter(|v| !v.is_null()) {
         None => Ok(None),
@@ -268,11 +225,7 @@ fn optional_abstain(reply: &Value, err: &'static str) -> Result<Option<bool>, &'
     }
 }
 
-/// Read a rewrite reply. A malformed requested rewrite fails the call; decision-only fields cannot discard a
-/// valid rewrite or an explicit rejection.
-///
-/// # Errors
-/// The failure text.
+/// Lowers a rewrite reply; `reject` takes precedence and malformed rewrites fail closed.
 pub(crate) fn lower_rewrite<'a>(
     reply: &'a Value,
     scratch: &'a mut SecureVec,
@@ -299,9 +252,7 @@ pub(crate) fn lower_rewrite<'a>(
             }
             Ok(Rewrite::Abstain)
         }
-        // The document is the plane's: this hook checks only that it is one (an object or an array) and
-        // passes its bytes on; the plane that declared the content type judges it.
-        // The SDK's `sort_keys` orders even unmodified objects recursively during serialization.
+        // SDK `sort_keys` recursively orders object keys during serialization.
         (Some(doc), None) if doc.is_object() || doc.is_array() => {
             if sdk_json::to_writer(&mut *scratch, doc).is_err() {
                 scratch.clear();
@@ -318,8 +269,7 @@ pub(crate) fn lower_rewrite<'a>(
     }
 }
 
-/// The six opinions a hook can give, so the lowering can be driven without the SDK's sink (the production one is
-/// [`OpinionIo`]).
+/// Sink abstraction so reply lowering can be unit-tested without an SDK `OpinionIo`.
 pub(crate) trait Say {
     fn abstain(&mut self) -> Result<(), Full>;
     fn prefer(&mut self, order: impl Iterator<Item = u32>) -> Result<(), Full>;
@@ -350,7 +300,6 @@ impl Say for OpinionIo {
     }
 }
 
-/// The opinion a decision gives: no opinion, an order, a set, a restriction or a refusal.
 pub(crate) fn decision_answer(out: &mut impl Say, decision: &Decision<'_>) -> Result<(), Full> {
     match decision {
         Decision::Abstain => out.abstain(),
@@ -367,7 +316,6 @@ pub(crate) fn decision_answer(out: &mut impl Say, decision: &Decision<'_>) -> Re
     }
 }
 
-/// The opinion a rewrite gives: no change, a replacement document or a refusal.
 pub(crate) fn rewrite_answer(out: &mut impl Say, rewrite: &Rewrite<'_>) -> Result<(), Full> {
     match rewrite {
         Rewrite::Abstain => out.abstain(),

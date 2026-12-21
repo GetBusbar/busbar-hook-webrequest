@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The JSON this plugin WRITES: the 1.5.5 byte spelling and member order, written directly into guarded
-//! storage. Reading is the sdk `json` module. Every write failure reaches the caller as `Full`.
+//! Direct JSON serialization into guarded `SecureVec` storage.
 
 use std::io::Write as _;
 
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::Full;
 
-/// `text` as a JSON string, escaped as serde_json escapes it.
 pub(crate) fn string(out: &mut impl std::io::Write, text: &str) -> Result<(), Full> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.write_all(b"\"").map_err(|_| Full)?;
     let bytes = text.as_bytes();
-    // Where the bytes not yet written start.
     let mut plain = 0;
     for (at, &b) in bytes.iter().enumerate() {
         let hex;
@@ -47,7 +44,6 @@ pub(crate) fn string(out: &mut impl std::io::Write, text: &str) -> Result<(), Fu
     out.write_all(b"\"").map_err(|_| Full)
 }
 
-/// An object under construction: members are written in the order they are added.
 pub(crate) struct Obj<'a> {
     out: &'a mut SecureVec,
     first: bool,
@@ -83,7 +79,7 @@ impl<'a> Obj<'a> {
         write!(self.out, "{value}").map_err(|_| Full)
     }
 
-    /// A float member: ryu's shortest text, `null` for a value JSON cannot carry.
+    /// Formats finite floats with ryu and emits `null` for non-finite values.
     pub(crate) fn float(&mut self, name: &str, value: f64) -> Result<(), Full> {
         self.key(name)?;
         if value.is_finite() {
@@ -95,7 +91,6 @@ impl<'a> Obj<'a> {
         .map_err(|_| Full)
     }
 
-    /// A member whose value `fill` writes.
     pub(crate) fn with(
         &mut self,
         name: &str,
@@ -110,7 +105,6 @@ impl<'a> Obj<'a> {
     }
 }
 
-/// An array whose elements `each` writes, comma-separated.
 pub(crate) fn array<T>(
     out: &mut SecureVec,
     items: impl IntoIterator<Item = T>,
