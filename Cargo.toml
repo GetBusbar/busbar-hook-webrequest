@@ -7,6 +7,10 @@
 # only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
 # both, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
+# THE ENGINE PIN HERE IS A TAG, NOT A COMMIT. `.busbar-ref` and the row name the `engine-green` tag, the permanent
+# pin of every engine plugin, and heal keeps that row on the tag. Cargo.lock records the exact commit: a `--locked`
+# build is fixed to it, and re-resolving the lock may take a newer engine.
+#
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: hook` plugin
 # (crate `busbar-hook-webrequest-plugin`). Its one busbar dependency is busbar-plugin-sdk, a Git dependency on GetBusbar/busbar at the pin in
@@ -20,7 +24,7 @@
 # `deps.toml` row in busbar first. Heal seeds resolution from busbar's lock at the pin; this
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
 # These table-source revisions record generated dependency provenance independently of the
-# runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
+# runtime SDK revision in Cargo.lock; repinning the SDK does not regenerate these tables.
 [workspace]
 resolver = "2"
 members = [
@@ -65,7 +69,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "3e48b10a21676a9bc40f09e44636494895af0568", version = "=1.6.0-rc.2", features = ["json", "codec", "http1"] }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "78b746973103cad7b7053e82772a7e88e3cc7776", version = "=1.6.0-rc.2", features = ["json", "codec", "http1"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
