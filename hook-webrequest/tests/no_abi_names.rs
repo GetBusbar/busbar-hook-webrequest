@@ -198,3 +198,71 @@ fn the_source_names_no_sdk_wire_path() {
         found.join("\n")
     );
 }
+
+#[test]
+fn an_import_that_hides_a_wire_path_is_reported() {
+    let missed: Vec<&str> = [
+        "use busbar_plugin_sdk::hook; const T: u32 = hook::tag::VERDICT;",
+        "use busbar_plugin_sdk::hook as h;",
+        "use busbar_plugin_sdk::{hook, json};",
+        "use busbar_plugin_sdk::hook::{self};",
+        "use busbar_plugin_sdk::hook::{self as h};",
+        "use busbar_plugin_sdk::hook::*;",
+        "use busbar_plugin_sdk::*;",
+        "use busbar_plugin_sdk as sdk; type H = sdk::ffi::Host;",
+        "use busbar_plugin_sdk::{self as sdk};",
+        "extern crate busbar_plugin_sdk as sdk;",
+    ]
+    .into_iter()
+    .filter(|src| scan(src).is_empty())
+    .collect();
+    assert!(missed.is_empty(), "not reported:\n{}", missed.join("\n"));
+
+    for src in [
+        "busbar_plugin_sdk::export!(x::PLUGIN);",
+        "use busbar_plugin_sdk::typed::hook::Point;",
+        "use busbar_plugin_sdk::typed::hook::{self, Point};",
+        "use busbar_plugin_sdk::{typed::hook as hook, json};",
+        "use busbar_plugin_sdk::host::{level, HostExt as _};",
+        "use busbar_plugin_sdk::json::{self as sdk_json, Value};",
+    ] {
+        let found = scan(src);
+        assert!(found.is_empty(), "`{src}` is allowed, found {found:?}");
+    }
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    let ffi_on_line_2 = [(2usize, "busbar_plugin_sdk::ffi".to_owned())];
+    assert_eq!(
+        scan("fn f(r#type: u8) {}\nuse busbar_plugin_sdk::ffi::Host;"),
+        ffi_on_line_2
+    );
+    assert_eq!(scan("\nuse busbar_plugin_sdk::r#ffi::Host;"), ffi_on_line_2);
+
+    for literal in [
+        r###"r"busbar_plugin_sdk::ffi""###,
+        r###"r#"a "quoted" busbar_plugin_sdk::ffi"#"###,
+        r###"br#"a "quoted" busbar_plugin_sdk::ffi"#"###,
+    ] {
+        let quiet = format!("const S: T = {literal};");
+        let found = scan(&quiet);
+        assert!(found.is_empty(), "`{quiet}` names no path, found {found:?}");
+        let loud = format!("{quiet}\nuse busbar_plugin_sdk::ffi::Host;");
+        assert_eq!(scan(&loud), ffi_on_line_2, "after `{literal}`");
+    }
+}
+
+#[test]
+fn a_backslash_escapes_nothing_in_a_raw_string() {
+    for literal in [r#"r"C:\""#, r#"br"C:\""#, r#"cr"C:\""#] {
+        let src = format!("const S: T = {literal};\nuse busbar_plugin_sdk::ffi::Host;");
+        assert_eq!(
+            scan(&src),
+            [(2usize, "busbar_plugin_sdk::ffi".to_owned())],
+            "after `{literal}`"
+        );
+    }
+    let escaped = r#"const S: T = "a \" busbar_plugin_sdk::ffi";"#;
+    assert!(scan(escaped).is_empty(), "`{escaped}` names no path");
+}
