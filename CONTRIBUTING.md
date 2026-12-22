@@ -13,7 +13,8 @@ Thanks for your interest in improving `busbar-hook-webrequest`.
 ## Layout
 
 Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `hook-webrequest/` holds the plugin's logic and `hook-webrequest-plugin/` is the thin `cdylib` that packages it as a droppable `kind: hook` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+pinned to the `engine-green` tag that `.busbar-ref` names; `Cargo.lock` records the exact commit.
+The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
@@ -21,7 +22,8 @@ at the pin); change them there, not here.
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
+Internal CI resolves the `engine-green` pin in `.busbar-ref` to one commit per pipeline and tests
+against that commit. Never replace the tag name with a commit: CI refuses it. It runs formatting,
 strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
 actual linked door and the freshly built library through the public plugin loader. CI exports the
 absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
