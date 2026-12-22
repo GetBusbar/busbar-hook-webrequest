@@ -25,22 +25,30 @@ const PAIRS: &[(&str, &str)] = &[
 
 const ITEMS: &[&str] = &["Call", "RawOut", "Status", "HostFns"];
 
-#[derive(PartialEq)]
 enum Tok {
+    /// An identifier, a keyword or the glob `*`.
     Word(String),
     Path,
     Open,
     Close,
     Comma,
+    Bang,
 }
 
+/// The wire paths `src` names, or hides behind an import, each with its line.
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+    for (i, (line, tok)) in toks.iter().enumerate() {
+        if !matches!(tok, Tok::Word(word) if word == ROOT) {
+            continue;
+        }
+        match toks.get(i + 1).map(|t| &t.1) {
+            Some(Tok::Path) => {
+                walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+            }
+            Some(Tok::Word(word)) if word == "as" => found.push((*line, format!("{ROOT} as"))),
+            _ => {}
         }
     }
     found
@@ -55,13 +63,16 @@ fn walk_tree(
     match toks.get(at) {
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
-            if banned(&prefix[1..]) {
+            let next = toks.get(at + 1).map(|t| &t.1);
+            let ends_here = !matches!(next, Some(Tok::Path | Tok::Bang));
+            if banned(&prefix[1..]) || (ends_here && hides_a_wire_path(&prefix[1..])) {
                 found.push((*line, prefix.join("::")));
             }
-            let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
-            } else {
-                at + 1
+            let end = match next {
+                Some(Tok::Path) => walk_tree(toks, at + 2, prefix, found),
+                // The alias is a new name, not a segment of an SDK path.
+                Some(Tok::Word(word)) if word == "as" => at + 3,
+                _ => at + 1,
             };
             prefix.pop();
             end
@@ -92,6 +103,18 @@ fn banned(path: &[String]) -> bool {
     }
 }
 
+/// Whether a complete path imports the SDK root or a module that holds a wire item, so that a later path
+/// can reach the item without naming the root.
+fn hides_a_wire_path(path: &[String]) -> bool {
+    let holds_wire = |module: &str| PAIRS.iter().any(|(first, _)| *first == module);
+    let names_parent = |last: &str| matches!(last, "self" | "*");
+    match path {
+        [last] => names_parent(last) || holds_wire(last),
+        [module, last] => names_parent(last) && holds_wire(module),
+        _ => false,
+    }
+}
+
 fn tokens(src: &str) -> Vec<(usize, Tok)> {
     let mut out = Vec::new();
     let (mut line, mut chars) = (1, src.chars().peekable());
@@ -101,7 +124,7 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('\n', _, _) => line += 1,
             ('/', Some('/'), _) => skip_to(&mut chars, &mut line, "\n"),
             ('/', Some('*'), _) => skip_to(&mut chars, &mut line, "*/"),
-            ('"', _, _) => skip_string(&mut chars, &mut line, 0),
+            ('"', _, _) => skip_string(&mut chars, &mut line, None),
             ('\'', Some('\\'), _) => skip_to(&mut chars, &mut line, "'"),
             ('\'', Some(_), Some('\'')) => {
                 chars.nth(1);
@@ -113,19 +136,28 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
             ('{', _, _) => out.push((line, Tok::Open)),
             ('}', _, _) => out.push((line, Tok::Close)),
             (',', _, _) => out.push((line, Tok::Comma)),
+            ('!', _, _) => out.push((line, Tok::Bang)),
+            ('*', _, _) => out.push((line, Tok::Word("*".into()))),
             (c, _, _) if c.is_alphabetic() || c == '_' => {
                 let mut word = String::from(c);
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br" | "cr") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if ahead.next_if_eq(&'"').is_some() {
+                        chars = ahead;
+                        skip_string(&mut chars, &mut line, Some(hashes));
+                        continue;
+                    }
+                    // `r#name` is the identifier `name`, which the next turn lexes.
+                    if word == "r" && chars.next_if_eq(&'#').is_some() {
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -150,14 +182,16 @@ fn skip_to(chars: &mut Chars<'_>, line: &mut usize, end: &str) {
     }
 }
 
-fn skip_string(chars: &mut Chars<'_>, line: &mut usize, hashes: usize) {
+/// Skips to the end of a string. `raw` is the number of hashes that close a raw string, where a backslash escapes
+/// nothing.
+fn skip_string(chars: &mut Chars<'_>, line: &mut usize, raw: Option<usize>) {
     while let Some(c) = chars.next() {
         match c {
-            '\\' if hashes == 0 => {
+            '\\' if raw.is_none() => {
                 chars.next();
             }
             '\n' => *line += 1,
-            '"' if (0..hashes).all(|_| chars.next_if_eq(&'#').is_some()) => return,
+            '"' if (0..raw.unwrap_or(0)).all(|_| chars.next_if_eq(&'#').is_some()) => return,
             _ => {}
         }
     }
