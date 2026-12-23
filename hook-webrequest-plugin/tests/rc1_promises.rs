@@ -70,6 +70,7 @@ struct Said {
     restrict: Vec<String>,
     message: Option<String>,
     rewrite: Option<Vec<u8>>,
+    error: Option<u32>,
 }
 
 fn decode(bytes: &[u8]) -> Said {
@@ -98,6 +99,7 @@ fn decode(bytes: &[u8]) -> Said {
             htag::RESTRICT => said.restrict.push(text()),
             htag::MESSAGE => said.message = Some(text()),
             htag::REWRITE => said.rewrite = Some(body.to_vec()),
+            tag::ERROR => said.error = Some(u32::from_ne_bytes(body[0..4].try_into().unwrap())),
             _ => {}
         }
         at += 8 + len.next_multiple_of(8);
@@ -134,6 +136,10 @@ struct Call1 {
 }
 
 fn drive(point: u32, status: u64, body: &[u8]) -> Call1 {
+    drive_view(view(), point, status, body)
+}
+
+fn drive_view(view: Vec<u8>, point: u32, status: u64, body: &[u8]) -> Call1 {
     let image = Admitted::linked(&busbar_hook_webrequest::PLUGIN).expect("a linked image");
     let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
     let inst: Instance<kind::Marker> =
@@ -142,7 +148,7 @@ fn drive(point: u32, status: u64, body: &[u8]) -> Call1 {
             _ => panic!("open must give an instance"),
         };
     let mut bufs = ChainBufs::new();
-    let at = bufs.push(view());
+    let at = bufs.push(view);
     let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
         kind::pack::on_io(0, point, b.get(at), |c| f(c))
     };
@@ -267,4 +273,42 @@ fn promise_webrequest_notify_is_posted_and_never_changes_the_request() {
     let call = drive(kind::POINT_NOTIFY, 200, br#"{"reject":{"message":"no"}}"#);
     assert_posted(&call, "notify");
     assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN));
+}
+
+#[test]
+fn promise_webrequest_a_screening_stage_releases_content_only_on_an_abstain() {
+    for (stage, word) in [(kind::STAGE_SEND, "send"), (kind::STAGE_OUTPUT, "output")] {
+        let screen = |body: &[u8]| {
+            let mut v = Reply::new();
+            v.put_fact(kind::S_STAGE, stage).unwrap();
+            v.put(htag::CONTENT, br#"{"text":"secret"}"#).unwrap();
+            drive_view(v.as_bytes().to_vec(), kind::POINT_ROUTE, 200, body)
+        };
+        for body in [
+            &br#"{"rewrite":{"text":"[redacted]"}}"#[..],
+            br#"{"rewrite_base64":"AA=="}"#,
+            br#"{"order":[0]}"#,
+            br#"{"prioritize":[0]}"#,
+            br#"{"restrict":{"tags_any":["blocked"]}}"#,
+        ] {
+            let call = screen(body);
+            assert_posted(&call, "decide");
+            assert!(
+                contains(&call.need, &format!(r#""stage":{{"at":"{word}"}}"#)),
+                "the envelope names the {word} stage"
+            );
+            let reply = String::from_utf8_lossy(body);
+            assert_eq!(call.said.error, Some(7151), "{word}: {reply}");
+            assert_eq!(call.said.verb, None, "{word}: {reply}");
+        }
+
+        let call = screen(br#"{"reject":{"status":403,"message":"refused"}}"#);
+        assert_eq!(call.said.verb, Some(kind::VERB_REJECT), "{word}");
+        assert_eq!(call.said.reject_status, 403, "{word}");
+        assert_eq!(call.said.error, None, "{word}");
+
+        let call = screen(br#"{"abstain":true}"#);
+        assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN), "{word}");
+        assert_eq!(call.said.error, None, "{word}");
+    }
 }
