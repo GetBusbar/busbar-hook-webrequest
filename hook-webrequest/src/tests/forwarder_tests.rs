@@ -5,7 +5,7 @@ use busbar_plugin_sdk::fail::{failed, refused};
 use busbar_plugin_sdk::need::need::NeedErr;
 use busbar_plugin_sdk::types::Status;
 
-use crate::cold::{cap_exceeded, tap_transport_text, transport_text};
+use crate::cold::{tap_transport_text, transport_text};
 use crate::forwarder::{forward_failed, headers};
 use crate::settings::target;
 use crate::FORWARD_FAILED;
@@ -50,7 +50,10 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
         assert_eq!(fail.error(), FORWARD_FAILED, "{e:?}");
         assert_eq!(fail.text(), transport_text(e), "{e:?}");
     }
-    assert_eq!(transport_text(NeedErr::Limit), cap_exceeded());
+    assert_eq!(
+        transport_text(NeedErr::Limit),
+        "webrequest: the reply exceeded 65536 bytes, or the request exceeded core's limit"
+    );
     assert_eq!(
         transport_text(NeedErr::Timeout),
         "webrequest: request failed: error sending request"

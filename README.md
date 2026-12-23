@@ -128,6 +128,8 @@ Keys are in byte order, with `op` last.
   - `fields`: the plane's declared projection fields, as text values with keys in byte order;
   - `content_type`;
   - the plane's content document, as `content` when it is JSON and `content_base64` otherwise;
+  - `prior_tail_base64`: on a later window of a streamed output, the end of what was already
+    released just before this content (see [Output screening](#output-screening));
   - `user`: `key_id`, `key_name` and `user`, when granted.
 - **`candidates[]`**:
   - `idx`, `member` and `provider` (the providers-library entry), plus `tier` when present;
@@ -138,7 +140,7 @@ Keys are in byte order, with `op` last.
     `budget_remaining`.
 - **`context`**: `budget` buckets and `budget_remaining`.
 - **`stage`**:
-  - `at` is one of `candidate`, `routing`, `response` or `output`;
+  - `at` is one of `candidate`, `routing`, `response`, `output` or `send`;
   - `attempt_number`, `member`, `outcome`, `previous_failure`, `remaining_candidates` and `status`,
     when present.
 - **`notify`** envelopes carry no candidates, no budget and no user.
@@ -184,27 +186,36 @@ object or array, or when `rewrite_base64` is not a valid base64 string.
 ### Output screening
 
 A `decide` envelope with `"stage":{"at":"output"}` asks the service to screen the plane's output
-before delivery:
+before delivery. One with `"stage":{"at":"send"}` asks it to screen the request bytes bound for the
+upstream; core calls a `kind: gate` hook there when it has `prompt: rw` and no `phase:`, or
+`phase: send`. At either stage:
 
 1. Read the declared type from `request.content_type`.
 2. Read the document from `request.content` (JSON) or `request.content_base64` (other bytes).
 3. Screen the document, including reasoning text. A streamed answer arrives as successive bounded
-   windows (each led by the end of the previous one), and core releases each window once its gates
-   pass, so one envelope may hold only part of the output.
+   windows, and core releases each window once its gates pass, so one envelope may hold only part of
+   the output. When the envelope has `request.prior_tail_base64`, decode it and screen it joined in
+   front of the document: it holds the already released bytes that directly precede it, so a match
+   split across two windows is seen.
 4. Return `{"abstain":true}` to allow it. Return a rejection such as
    `{"reject":{"status":403,"message":"Output refused"}}` if screening fails or the service cannot
    screen the document.
 
-Core refuses other verdicts at this stage. A `rewrite` or `rewrite_base64` without a `reject`
-fails the hook (`BUSBAR-…-7151`) instead of being read as an abstain, so a redaction attempt
-never releases the unredacted output.
+The hook refuses other verdicts at these stages, because core would release the content on them. An
+active `restrict`, a non-empty `order` or `prioritize`, or a `rewrite` or `rewrite_base64`, without
+a `reject`, fails the hook (`BUSBAR-…-7151`) instead of being read as an abstain, so a redaction
+attempt is never taken for approval of the unredacted content. Core always refuses the output when
+the hook fails; at `send` the binding's `on_error` decides. A service that also orders candidates
+must therefore check `stage.at` before it answers; `"abstain": true` still wins over `order` and
+`prioritize`.
 
 ### Failures are failures
 
 For `decide` and `transform`, any of the following fails the hook (`BUSBAR-…-7151`), and the
 binding's `on_error` applies:
 
-- **Transport:** a transport failure or a timeout.
+- **Transport:** a transport failure, a timeout, or a request over core's size limit. Core does not
+  tell that last one from an oversized reply, so the message names both.
 - **Status:** a status outside 2xx, including a 3xx ("redirect not followed") and any status
   outside `100–999`.
 - **Body:** an empty body (a `204` included), a body over 65536 bytes, one nested past
@@ -213,8 +224,9 @@ binding's `on_error` applies:
   is reached (see the reply tables: a `reject` wins before any other field is read, a `restrict`
   wins before `order`, `prioritize` and `abstain`, and `transform` ignores the decision fields). A
   reply with no verdict fails when it says `"abstain": false` or holds an unrecognized top-level
-  key; one that says `"abstain": true` abstains without the unknown-key check. At the output
-  stage, a `rewrite` or `rewrite_base64` with no `reject` fails.
+  key; one that says `"abstain": true` abstains without the unknown-key check. At the `send` and
+  `output` stages, every verdict but a `reject` or an abstain fails (see
+  [Output screening](#output-screening)).
 
 An error status is reported with the backend status fact. An abstain is only ever deliberate. It
 happens in three cases:

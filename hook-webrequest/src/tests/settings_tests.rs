@@ -132,6 +132,9 @@ fn userinfo_becomes_a_basic_header_and_leaves_the_url() {
     // RFC 7617: username alone encodes with an empty password.
     let t = target("https://user@h.example/").unwrap();
     assert_eq!(t.authorization.as_deref(), Some(&b"Basic dXNlcjo="[..]));
+    // base64(":token"): a password without a user is still a credential.
+    let t = target("https://:token@h.example/").unwrap();
+    assert_eq!(t.authorization.as_deref(), Some(&b"Basic OnRva2Vu"[..]));
     assert!(target("https://user%3Aname:pw@h.example/").is_err());
     assert!(target("https://%ff:pw@h.example/").is_err());
 }
@@ -237,6 +240,21 @@ fn a_raw_control_in_the_userinfo_is_refused_however_the_slashes_are_written() {
         );
     }
     assert!(target("https:///h.example/a\tb").is_ok());
+    // Outside the userinfo the URL parser drops them, as it does without a credential.
+    for url in [
+        "https://user:pw@hooks.example\n",
+        "https://user:pw@hooks.example\r\n",
+        "https://user:pw@hooks.\texample/",
+    ] {
+        let t = target(url).unwrap_or_else(|e| panic!("{url:?}: {e}"));
+        assert_eq!(t.url.as_slice(), b"https://hooks.example/", "{url:?}");
+        // base64("user:pw")
+        assert_eq!(
+            t.authorization.as_deref(),
+            Some(&b"Basic dXNlcjpwdw=="[..]),
+            "{url:?}"
+        );
+    }
 }
 
 #[test]
@@ -294,12 +312,24 @@ fn the_bag_is_read_once_and_the_url_is_held_guarded() {
     ] {
         assert!(crate::settings::read(bag.as_bytes()).is_err(), "{bag}");
     }
-    let deep = format!(
-        r#"{{"url":"https://h.example/","x":{}1{}}}"#,
-        "[".repeat(300),
-        "]".repeat(300)
-    );
-    assert!(crate::settings::read(deep.as_bytes()).is_err());
+}
+
+#[test]
+fn settings_nested_past_the_depth_limit_are_refused_by_the_plugin() {
+    use busbar_plugin_sdk::json::MAX_JSON_DEPTH;
+    // The bag itself is the first level.
+    let nested = |levels: usize| {
+        format!(
+            r#"{{"url":"https://h.example/","x":{}1{}}}"#,
+            "[".repeat(levels - 1),
+            "]".repeat(levels - 1)
+        )
+    };
+    assert!(crate::settings::read(nested(MAX_JSON_DEPTH).as_bytes()).is_ok());
+    let Err(why) = crate::settings::read(nested(MAX_JSON_DEPTH + 1).as_bytes()) else {
+        panic!("one level past the limit was accepted");
+    };
+    assert!(why.contains("JSON nesting exceeds"), "{why}");
 }
 
 #[test]
@@ -409,12 +439,18 @@ fn an_at_in_the_password_and_an_ipv6_host_keep_their_meaning() {
 
 #[test]
 fn legacy_timeout_migration_preserves_exact_unknown_json_values() {
-    let bag = br#"{"url":"https://h.example/","timeout_ms":250,"scale":0.1000000000000000000001,"extra":{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":12345678901.1234567},"token":{"$sonic_rs::private::JsonNumber":"abc"}}"#;
-    let loaded = load(bag).expect("exact unknown values migrate cleanly");
+    // A physical key spelled like the reader's number token is an ordinary key.
+    let token = format!(r#"{{"{}":"7"}}"#, busbar_plugin_sdk::json::NUMBER_TOKEN);
+    let bag = format!(
+        r#"{{"url":"https://h.example/","timeout_ms":250,"scale":0.1000000000000000000001,"extra":{{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":12345678901.1234567}},"token":{token}}}"#
+    );
+    let loaded = load(bag.as_bytes()).expect("exact unknown values migrate cleanly");
     let converted = loaded.converted.expect("timeout_ms triggers migration");
     assert_eq!(
-        converted.config.as_slice(),
-        br#"{"extra":{"big":18446744073709551617,"huge":1e+400,"neg_zero":-0,"precise":12345678901.1234567},"scale":0.1000000000000000000001,"token":{"$sonic_rs::private::JsonNumber":"abc"},"url":"https://h.example/"}"#
+        std::str::from_utf8(&converted.config).unwrap(),
+        format!(
+            r#"{{"extra":{{"big":18446744073709551617,"huge":1e+400,"neg_zero":-0,"precise":12345678901.1234567}},"scale":0.1000000000000000000001,"token":{token},"url":"https://h.example/"}}"#
+        )
     );
     assert_eq!(converted.limits.as_deref(), Some(r#"{"timeout_ms":250}"#));
 

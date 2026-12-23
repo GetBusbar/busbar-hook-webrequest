@@ -1,25 +1,77 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Order-preserving JSON value tree for hook target replies.
-//! Preserves duplicate keys so `reply::interpret` can fail closed, preserves insertion order on
-//! unread subtrees, preserves exact numeric lexemes, and writes object members in sorted key order.
+//! JSON value tree for hook target replies, held in storage that is wiped on drop: a rewrite
+//! document is request content. Object members are kept in key order, a repeated key is noted so
+//! `reply::interpret` can fail closed, and numbers keep the exact text the target sent.
 
+use std::borrow::Borrow;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write as _;
 
 use busbar_plugin_sdk::json as sdk_json;
-use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::secure::{SecureString, SecureVec};
+use busbar_plugin_sdk::typed::Full;
+use serde::de::value::SeqAccessDeserializer;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::ser::{Serialize, SerializeMap, Serializer};
+
+use crate::json;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReplyValue {
     Null,
     Bool(bool),
-    Number(sdk_json::Number),
-    String(String),
+    /// The number's JSON text.
+    Number(SecureString),
+    String(SecureString),
     Array(Vec<ReplyValue>),
-    Object(Vec<(String, ReplyValue)>),
+    Object(Members),
+}
+
+/// An object key, ordered by its bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct Key(SecureString);
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.as_bytes().cmp(other.0.as_bytes())
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Borrow<[u8]> for Key {
+    fn borrow(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// An object's members in key order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Members {
+    by_key: BTreeMap<Key, ReplyValue>,
+    repeated: bool,
+}
+
+impl Members {
+    /// Whether the object stated one key more than once.
+    pub(crate) fn repeated(&self) -> bool {
+        self.repeated
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.by_key.keys().map(|key| key.0.as_str())
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &ReplyValue> {
+        self.by_key.values()
+    }
 }
 
 impl ReplyValue {
@@ -44,14 +96,14 @@ impl ReplyValue {
 
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(n) if n.as_str() != "-0" => n.as_i64(),
+            Self::Number(text) if text.as_str() != "-0" => text.as_str().parse().ok(),
             _ => None,
         }
     }
 
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) => n.as_u64(),
+            Self::Number(text) => text.as_str().parse().ok(),
             _ => None,
         }
     }
@@ -70,18 +122,34 @@ impl ReplyValue {
         }
     }
 
-    pub(crate) fn as_object(&self) -> Option<&[(String, ReplyValue)]> {
+    pub(crate) fn as_object(&self) -> Option<&Members> {
         match self {
-            Self::Object(members) => Some(members.as_slice()),
+            Self::Object(members) => Some(members),
             _ => None,
         }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&ReplyValue> {
-        let Self::Object(members) = self else {
-            return None;
-        };
-        members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.as_object()?.by_key.get(key.as_bytes())
+    }
+
+    /// Writes the value as compact JSON, object members in key order.
+    pub(crate) fn write_json(&self, out: &mut SecureVec) -> Result<(), Full> {
+        match self {
+            Self::Null => out.write_all(b"null").map_err(|_| Full),
+            Self::Bool(true) => out.write_all(b"true").map_err(|_| Full),
+            Self::Bool(false) => out.write_all(b"false").map_err(|_| Full),
+            Self::Number(text) => out.write_all(text.as_bytes()).map_err(|_| Full),
+            Self::String(text) => json::string(out, text.as_str()),
+            Self::Array(items) => json::array(out, items, |out, item| item.write_json(out)),
+            Self::Object(members) => {
+                let mut object = json::Obj::open(out)?;
+                for (key, value) in &members.by_key {
+                    object.with(key.0.as_str(), |out| value.write_json(out))?;
+                }
+                object.close()
+            }
+        }
     }
 }
 
@@ -99,42 +167,35 @@ pub(crate) fn parse_reply(body: &[u8]) -> Result<ReplyValue, sdk_json::BorrowedE
     sdk_json::from_slice_borrowed(body, &mut arena)
 }
 
-enum FirstKey {
+/// A map key as the SDK's borrowed reader yields it: its number token, matched by address, or an object key.
+enum Name {
     Number,
-    Text(String),
+    Key(Key),
 }
 
-struct FirstKeySeed;
+struct NameSeed;
 
-impl<'de> DeserializeSeed<'de> for FirstKeySeed {
-    type Value = FirstKey;
+impl<'de> DeserializeSeed<'de> for NameSeed {
+    type Value = Name;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<FirstKey, D::Error> {
-        d.deserialize_string(self)
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Name, D::Error> {
+        d.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for FirstKeySeed {
-    type Value = FirstKey;
+impl<'de> Visitor<'de> for NameSeed {
+    type Value = Name;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a string key")
     }
 
-    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<FirstKey, E> {
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Name, E> {
         if sdk_json::is_number_token(v) {
-            Ok(FirstKey::Number)
+            Ok(Name::Number)
         } else {
-            Ok(FirstKey::Text(v.to_owned()))
+            Ok(Name::Key(Key(SecureString::from(v))))
         }
-    }
-
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<FirstKey, E> {
-        Ok(FirstKey::Text(v.to_owned()))
-    }
-
-    fn visit_string<E: de::Error>(self, v: String) -> Result<FirstKey, E> {
-        Ok(FirstKey::Text(v))
     }
 }
 
@@ -153,90 +214,40 @@ impl<'de> Deserialize<'de> for ReplyValue {
                 Ok(ReplyValue::Bool(v))
             }
 
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<ReplyValue, E> {
-                Ok(ReplyValue::Number(sdk_json::Number::from(v)))
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<ReplyValue, E> {
-                Ok(ReplyValue::Number(sdk_json::Number::from(v)))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<ReplyValue, E> {
-                sdk_json::Number::from_f64(v)
-                    .map(ReplyValue::Number)
-                    .ok_or_else(|| E::custom("JSON number out of range"))
-            }
-
             fn visit_str<E: de::Error>(self, v: &str) -> Result<ReplyValue, E> {
-                Ok(ReplyValue::String(v.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, v: String) -> Result<ReplyValue, E> {
-                Ok(ReplyValue::String(v))
+                Ok(ReplyValue::String(SecureString::from(v)))
             }
 
             fn visit_unit<E: de::Error>(self) -> Result<ReplyValue, E> {
                 Ok(ReplyValue::Null)
             }
 
-            fn visit_none<E: de::Error>(self) -> Result<ReplyValue, E> {
-                Ok(ReplyValue::Null)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ReplyValue, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
-                    items.push(item);
-                }
-                Ok(ReplyValue::Array(items))
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ReplyValue, A::Error> {
+                Vec::<ReplyValue>::deserialize(SeqAccessDeserializer::new(seq))
+                    .map(ReplyValue::Array)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ReplyValue, A::Error> {
-                let mut members = Vec::new();
-                let mut next = match map.next_key_seed(FirstKeySeed)? {
-                    None => return Ok(ReplyValue::Object(members)),
-                    Some(FirstKey::Number) => {
-                        let lexeme = map.next_value::<&'de str>()?;
-                        if map.next_key::<de::IgnoredAny>()?.is_some() {
-                            return Err(de::Error::custom("a number holds exactly one entry"));
+                let mut members = Members::default();
+                loop {
+                    match map.next_key_seed(NameSeed)? {
+                        None => return Ok(ReplyValue::Object(members)),
+                        Some(Name::Key(key)) => {
+                            let value = map.next_value()?;
+                            members.repeated |= members.by_key.insert(key, value).is_some();
                         }
-                        return sdk_json::parse::<sdk_json::Number>(lexeme.as_bytes())
-                            .map(ReplyValue::Number)
-                            .map_err(de::Error::custom);
+                        Some(Name::Number) => {
+                            let text = map.next_value::<&'de str>()?;
+                            if map.next_key::<de::IgnoredAny>()?.is_some() {
+                                return Err(de::Error::custom("a number holds exactly one entry"));
+                            }
+                            return Ok(ReplyValue::Number(SecureString::from(text)));
+                        }
                     }
-                    Some(FirstKey::Text(key)) => Some(key),
-                };
-                while let Some(key) = next {
-                    let value = map.next_value()?;
-                    members.push((key, value));
-                    next = map.next_key::<String>()?;
                 }
-                Ok(ReplyValue::Object(members))
             }
         }
 
         deserializer.deserialize_any(ReplyVisitor)
-    }
-}
-
-impl Serialize for ReplyValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Null => serializer.serialize_unit(),
-            Self::Bool(b) => serializer.serialize_bool(*b),
-            Self::Number(n) => n.serialize(serializer),
-            Self::String(s) => serializer.serialize_str(s),
-            Self::Array(items) => items.serialize(serializer),
-            Self::Object(members) => {
-                let mut ordered: Vec<(&str, &ReplyValue)> =
-                    members.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                ordered.sort_by(|a, b| a.0.cmp(b.0));
-                let mut map = serializer.serialize_map(Some(ordered.len()))?;
-                for (k, v) in ordered {
-                    map.serialize_entry(k, v)?;
-                }
-                map.end()
-            }
-        }
     }
 }

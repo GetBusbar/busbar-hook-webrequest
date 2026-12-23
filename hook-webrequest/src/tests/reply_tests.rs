@@ -218,7 +218,7 @@ fn a_reject_wins_over_every_verb_whatever_its_details() {
 }
 
 #[test]
-fn an_output_gate_rewrite_fails_instead_of_abstaining() {
+fn a_rewrite_at_a_screening_stage_fails_instead_of_abstaining() {
     for text in [
         r#"{"rewrite":{"text":"[redacted]"}}"#,
         r#"{"rewrite_base64":"AA=="}"#,
@@ -227,13 +227,13 @@ fn an_output_gate_rewrite_fails_instead_of_abstaining() {
     ] {
         assert_eq!(lower_decision(&json(text)), Ok(Decision::Abstain), "{text}");
         assert_eq!(
-            lower_output_decision(&json(text)),
-            Err(REWRITE_AT_OUTPUT),
+            lower_screen_decision(&json(text)),
+            Err(REWRITE_AT_SCREEN),
             "{text}"
         );
     }
     assert_eq!(
-        lower_output_decision(&json(
+        lower_screen_decision(&json(
             r#"{"reject":{"status":403,"message":"Output refused"},"rewrite":{"a":1}}"#
         )),
         Ok(Decision::Reject {
@@ -246,15 +246,56 @@ fn an_output_gate_rewrite_fails_instead_of_abstaining() {
         "[]",
         r#"{"abstain":true}"#,
         r#"{"rewrite":null,"rewrite_base64":false}"#,
-        r#"{"order":[1,0]}"#,
+        r#"{"abstain":true,"order":[1,0]}"#,
         r#"{"mode":1}"#,
     ] {
         assert_eq!(
-            lower_output_decision(&json(text)),
+            lower_screen_decision(&json(text)),
             lower_decision(&json(text)),
             "{text}"
         );
     }
+}
+
+#[test]
+fn a_routing_verdict_at_a_screening_stage_fails_instead_of_releasing_the_content() {
+    for text in [
+        r#"{"order":[0]}"#,
+        r#"{"prioritize":[1,0]}"#,
+        r#"{"restrict":{"tags_any":["blocked"]}}"#,
+        r#"{"restrict":{"tags_any":[]}}"#,
+        r#"{"abstain":true,"restrict":{"tags_any":["blocked"]}}"#,
+    ] {
+        assert_eq!(
+            lower_screen_decision(&json(text)),
+            Err(VERDICT_AT_SCREEN),
+            "{text}"
+        );
+    }
+    for text in [r#"{"order":[]}"#, r#"{"prioritize":[]}"#] {
+        assert_eq!(
+            lower_screen_decision(&json(text)),
+            Ok(Decision::Abstain),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn reply_text_and_numbers_have_shared_sdk_custody() {
+    fn guarded(_: &busbar_plugin_sdk::secure::SecureString) {}
+    let reply = json(r#"{"rewrite":["a\nb",4111111111111111]}"#);
+    let [ReplyValue::String(text), ReplyValue::Number(number)] =
+        reply["rewrite"].as_array().unwrap()
+    else {
+        panic!("a string and a number");
+    };
+    guarded(text);
+    guarded(number);
+    assert_eq!(
+        (text.as_str(), number.as_str()),
+        ("a\nb", "4111111111111111")
+    );
 }
 
 #[test]
@@ -468,15 +509,37 @@ fn a_null_abstain_is_not_stated() {
 }
 
 #[test]
-fn rewrite_serialization_orders_nested_keys_without_normalizing_the_reply() {
+fn rewrite_serialization_orders_nested_keys() {
     let mut scratch = SecureVec::new();
     let reply = ok(br#"{"rewrite":{"z":[{"y":1,"x":2}],"a":0},"ignored":{"b":1,"a":2}}"#).unwrap();
     assert_eq!(
         lower_rewrite(&reply, &mut scratch),
         Ok(Rewrite::Replace(br#"{"a":0,"z":[{"x":2,"y":1}]}"#))
     );
-    let ignored = reply["ignored"].as_object().unwrap();
-    assert_eq!(ignored.iter().next().unwrap().0, "b");
+    let every = r#"{"b":[null,true,false,"q\"\\\n\u0001é",[],{}],"a":-1.5E-3}"#;
+    let reply = json(&format!(r#"{{"rewrite":{every}}}"#));
+    assert_eq!(
+        lower_rewrite(&reply, &mut scratch),
+        Ok(Rewrite::Replace(
+            r#"{"a":-1.5E-3,"b":[null,true,false,"q\"\\\n\u0001é",[],{}]}"#.as_bytes()
+        ))
+    );
+}
+
+#[test]
+fn a_rewrite_key_spelled_like_the_number_token_stays_a_key() {
+    let mut scratch = SecureVec::new();
+    let token = sdk_json::NUMBER_TOKEN;
+    for doc in [
+        format!(r#"{{"{token}":"7"}}"#),
+        format!(r#"{{"{token}":"7","z":1}}"#),
+    ] {
+        let reply = ok(format!(r#"{{"rewrite":{doc}}}"#).as_bytes()).unwrap();
+        assert_eq!(
+            lower_rewrite(&reply, &mut scratch),
+            Ok(Rewrite::Replace(doc.as_bytes()))
+        );
+    }
 }
 
 #[test]
@@ -487,7 +550,7 @@ fn opaque_rewrite_preserves_exact_json_numbers_while_typed_fields_still_validate
     assert_eq!(
         lower_rewrite(&reply, &mut scratch),
         Ok(Rewrite::Replace(
-            br#"{"big":18446744073709551617,"huge":1e+400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
+            br#"{"big":18446744073709551617,"huge":1e400,"neg_zero":-0,"precise":0.1000000000000000000001}"#
         ))
     );
 
