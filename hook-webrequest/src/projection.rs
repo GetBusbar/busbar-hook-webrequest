@@ -81,6 +81,8 @@ struct View<'a> {
     content_type: Option<&'a str>,
     fields: BTreeMap<&'a str, &'a str>,
     content: Option<&'a [u8]>,
+    /// The bytes released just before `content`.
+    prior_tail: Option<&'a [u8]>,
     budget_remaining: Option<i64>,
     user: Option<&'a str>,
     key_id: Option<&'a str>,
@@ -168,6 +170,11 @@ impl<'a> View<'a> {
                     read.projected_input_len = read.projected_input_len.saturating_sub(len);
                 }
             }
+        }
+        // `items` yields the tail as `Other`, which took its length off the estimate; it is sent, so add it back.
+        if let Some(tail) = view.prior_tail()?.filter(|tail| !tail.is_empty()) {
+            read.projected_input_len = read.projected_input_len.saturating_add(tail.len());
+            read.prior_tail = Some(tail);
         }
         Ok(read)
     }
@@ -279,7 +286,8 @@ fn is_json_content(content: &[u8]) -> bool {
 
 pub(crate) struct Envelope {
     pub(crate) body: SecureVec,
-    pub(crate) output: bool,
+    /// The service is asked to screen content core releases unless the verdict is a reject.
+    pub(crate) screens: bool,
 }
 
 /// Serializes `view` into a guarded JSON envelope; omits candidates, budgets, and user for `Op::Notify`.
@@ -318,7 +326,7 @@ pub(crate) fn write(op: Op, view: Lent<'_>) -> Result<Envelope, Fail> {
     env.close()?;
     Ok(Envelope {
         body: out,
-        output: view.stage == Some(stage::OUTPUT),
+        screens: matches!(view.stage, Some(stage::SEND | stage::OUTPUT)),
     })
 }
 
@@ -424,6 +432,9 @@ fn request_json(out: &mut SecureVec, v: &View<'_>, json_content: bool) -> Result
     if let Some(group) = v.group {
         o.str("group", group)?;
     }
+    if let Some(tail) = v.prior_tail {
+        o.with("prior_tail_base64", |out| base64_json(out, tail))?;
+    }
     if v.key_id.is_some() || v.key_name.is_some() || v.user.is_some() {
         o.with("user", |out| {
             let mut u = Obj::open(out)?;
@@ -448,6 +459,7 @@ fn stage_word(stage: u64) -> Option<&'static str> {
         stage::ROUTING => Some("routing"),
         stage::RESPONSE => Some("response"),
         stage::OUTPUT => Some("output"),
+        stage::SEND => Some("send"),
         _ => None,
     }
 }
