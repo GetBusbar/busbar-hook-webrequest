@@ -93,6 +93,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Doc, String> {
             sdk_json::MAX_JSON_DEPTH
         ));
     }
+    // Escaped strings, a credential among them, decode into this arena, which is wiped on drop.
     let mut arena = SecureVec::zeroed(bytes.len());
     let doc: Doc =
         sdk_json::from_slice_borrowed(bytes, &mut arena).map_err(|e| invalid(e.reason()))?;
@@ -161,7 +162,8 @@ impl<'de> Visitor<'de> for UrlSeed<'_> {
         Ok(Member::Url(SecureString::from(text)))
     }
 
-    // Adopt owned escaped String directly into SecureString so its allocation is wiped on drop.
+    // The borrowed reader lends every string, so it never calls this; a block handed over is adopted, not copied and
+    // left unwiped.
     fn visit_string<E: de::Error>(self, text: String) -> Result<Member, E> {
         Ok(Member::Url(SecureString::from(text)))
     }
@@ -195,7 +197,7 @@ impl<'de> Visitor<'de> for UrlSeed<'_> {
     }
 }
 
-/// Distinguishes sonic-rs `use_rawnumber` sentinel keys from normal object keys.
+/// Tells the SDK borrowed reader's number token, matched by address, from an object key, even one spelled like it.
 enum FirstKey {
     Number,
     Text(String),
@@ -523,7 +525,6 @@ pub(crate) fn split_userinfo(raw: &str) -> Result<Split, String> {
 pub(crate) struct Parsed {
     pub(crate) url: url::Url,
     pub(crate) userinfo: Option<Range<usize>>,
-    authority: Option<Range<usize>>,
 }
 
 /// Strips userinfo before invoking `url::Url::parse` so the parser never holds an unwiped credential copy.
@@ -539,7 +540,6 @@ pub(crate) fn parsed(raw: &str) -> Result<Parsed, String> {
     Ok(Parsed {
         url,
         userinfo: split.userinfo,
-        authority: split.authority,
     })
 }
 
@@ -548,11 +548,7 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
     if raw.trim().is_empty() {
         return Err(format!("{ALIAS}: settings.url is required"));
     }
-    let Parsed {
-        mut url,
-        userinfo,
-        authority,
-    } = parsed(raw)?;
+    let Parsed { mut url, userinfo } = parsed(raw)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "{ALIAS}: settings.url must be an http:// or https:// URL (got '{}')",
@@ -574,8 +570,9 @@ pub(crate) fn target(raw: &str) -> Result<Target, String> {
                 "{ALIAS}: settings.url userinfo names a user containing an encoded ':', which Basic authorization cannot carry (RFC 7617); the password goes after the first ':'"
             ));
         }
-        // Reject raw tab/CR/LF in authority because WHATWG silently strips them from credentials.
-        if authority.is_some_and(|range| raw[range].contains(['\t', '\r', '\n'])) {
+        // WHATWG silently strips raw tab/CR/LF, which would alter the credential; elsewhere in the URL that is
+        // harmless.
+        if info.contains(['\t', '\r', '\n']) {
             return Err(control_refused());
         }
         authorization = basic_authorization(info)?;

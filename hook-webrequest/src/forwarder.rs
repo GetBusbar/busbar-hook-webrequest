@@ -88,9 +88,9 @@ impl Hook for Webrequest {
             ));
         };
         // Drop the guarded POST body as soon as FETCH completes so request content is wiped early.
-        let (sent, output) = {
+        let (sent, screens) = {
             let envelope = view.read(|view| projection::write(op, view))?;
-            (self.forward(cx, op, &envelope.body).await, envelope.output)
+            (self.forward(cx, op, &envelope.body).await, envelope.screens)
         };
         if op == Op::Notify {
             // Fire-and-forget tap: never fail the served request.
@@ -112,8 +112,8 @@ impl Hook for Webrequest {
         let malformed = |why: &str| reply_failed(cold::malformed(why).into());
         if op == Op::Decide {
             drop(scratch);
-            let decision = if output {
-                reply::lower_output_decision(&value)
+            let decision = if screens {
+                reply::lower_screen_decision(&value)
             } else {
                 reply::lower_decision(&value)
             };

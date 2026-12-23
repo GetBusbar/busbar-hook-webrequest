@@ -75,11 +75,20 @@ pub(crate) fn cap_exceeded() -> String {
     format!("{ALIAS}: response exceeded {MAX_REPLY_BYTES} byte cap")
 }
 
+/// A FETCH answers `Limit` for an oversized reply and for a request that does not fit core's buffer, and does not
+/// say which.
+#[cold]
+fn limit_exceeded() -> String {
+    format!(
+        "{ALIAS}: the reply exceeded {MAX_REPLY_BYTES} bytes, or the request exceeded core's limit"
+    )
+}
+
 /// Formats transport errors with a fixed prefix so target details are never leaked.
 #[cold]
 pub(crate) fn transport_text(e: NeedErr) -> String {
     match e {
-        NeedErr::Limit => cap_exceeded(),
+        NeedErr::Limit => limit_exceeded(),
         _ => format!("{ALIAS}: request failed: error sending request"),
     }
 }

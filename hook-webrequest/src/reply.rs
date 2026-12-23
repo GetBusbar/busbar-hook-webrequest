@@ -4,8 +4,6 @@
 //! Validates HTTP replies from the hook target and lowers JSON verdicts into hook opinions.
 //! Reject and restrict take precedence; malformed or ambiguous replies fail closed.
 
-use std::collections::BTreeSet;
-
 use busbar_plugin_sdk::codec;
 use busbar_plugin_sdk::json as sdk_json;
 use busbar_plugin_sdk::secure::SecureVec;
@@ -13,6 +11,7 @@ use busbar_plugin_sdk::typed::hook::OpinionIo;
 use busbar_plugin_sdk::typed::Full;
 
 use crate::cold;
+use crate::reply_tree::Members;
 pub(crate) use crate::reply_tree::{parse_reply, ReplyValue};
 
 /// Maximum response body size accepted from the hook target (also set as FETCH `max_body`).
@@ -23,8 +22,10 @@ pub(crate) const INVALID_DECISION: &str =
     "hook decision reply has invalid order, prioritize or abstain fields";
 pub(crate) const UNKNOWN_DECISION_FIELD: &str =
     "hook decision reply has an unknown field and no verdict";
-pub(crate) const REWRITE_AT_OUTPUT: &str =
-    "hook decision reply at the output stage cannot rewrite the output";
+pub(crate) const REWRITE_AT_SCREEN: &str =
+    "hook decision reply at the send or output stage cannot rewrite the content";
+pub(crate) const VERDICT_AT_SCREEN: &str =
+    "hook decision reply at the send or output stage can only reject or abstain";
 pub(crate) const INVALID_REWRITE_REPLY: &str =
     "hook rewrite reply has an invalid abstain field or an unknown field";
 const INVALID_RESTRICTION: &str = "hook restriction must contain a tags_any array of strings";
@@ -99,25 +100,17 @@ pub(crate) fn interpret(status: u16, body: &[u8]) -> Result<ReplyValue, Failure>
 
 /// Rejects duplicate keys anywhere in the JSON tree, including ignored subtrees.
 fn has_duplicate_keys(value: &ReplyValue) -> bool {
-    if let Some(items) = value.as_array() {
-        return items.iter().any(has_duplicate_keys);
-    }
-    let Some(members) = value.as_object() else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    for (key, member) in members.iter() {
-        if !seen.insert(key.as_str()) || has_duplicate_keys(member) {
-            return true;
+    match value {
+        ReplyValue::Array(items) => items.iter().any(has_duplicate_keys),
+        ReplyValue::Object(members) => {
+            members.repeated() || members.values().any(has_duplicate_keys)
         }
+        _ => false,
     }
-    false
 }
 
-fn all_known_reply_keys(members: &[(String, ReplyValue)]) -> bool {
-    members
-        .iter()
-        .all(|(k, _)| KNOWN_REPLY_KEYS.contains(&k.as_str()))
+fn all_known_reply_keys(members: &Members) -> bool {
+    members.keys().all(|key| KNOWN_REPLY_KEYS.contains(&key))
 }
 
 /// Accepts 2xx or 3xx for `notify` taps without following redirects or reading a body.
@@ -195,14 +188,20 @@ pub(crate) fn lower_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'stati
     Ok(Decision::Abstain)
 }
 
-/// Output-stage decision lowering: rejects rewrite replies unless `reject` takes precedence.
-pub(crate) fn lower_output_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'static str> {
+/// Decision lowering where the service screens content (`send` and `output`). Core would release the content on an
+/// ordering or a restriction, so anything other than a reject or an abstain fails instead.
+pub(crate) fn lower_screen_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'static str> {
     let rewrites =
         verb(reply.get("rewrite")).is_some() || verb(reply.get("rewrite_base64")).is_some();
     if rewrites && verb(reply.get("reject")).is_none() {
-        return Err(REWRITE_AT_OUTPUT);
+        return Err(REWRITE_AT_SCREEN);
     }
-    lower_decision(reply)
+    match lower_decision(reply)? {
+        decision @ (Decision::Reject { .. } | Decision::Abstain) => Ok(decision),
+        // An empty order or set is an abstain at every stage.
+        Decision::Prefer([]) | Decision::Prioritize([]) => Ok(Decision::Abstain),
+        _ => Err(VERDICT_AT_SCREEN),
+    }
 }
 
 fn index(v: &ReplyValue) -> Option<u32> {
@@ -253,9 +252,8 @@ pub(crate) fn lower_rewrite<'a>(
             }
             Ok(Rewrite::Abstain)
         }
-        // SDK `sort_keys` recursively orders object keys during serialization.
         (Some(doc), None) if doc.is_object() || doc.is_array() => {
-            if sdk_json::to_writer(&mut *scratch, doc).is_err() {
+            if doc.write_json(scratch).is_err() {
                 scratch.clear();
                 return Err(INVALID_REWRITE);
             }

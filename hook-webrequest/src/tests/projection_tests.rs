@@ -201,23 +201,24 @@ fn a_stage_tap_writes_the_stage_object_and_only_then() {
 }
 
 #[test]
-fn only_an_output_stage_view_is_marked_as_an_output_gate() {
+fn only_send_and_output_stage_views_are_marked_as_screens() {
     use busbar_plugin_sdk::typed::hook::View;
-    let output = |v: &Reply| {
+    let screens = |v: &Reply| {
         crate::projection::write(Op::Decide, View::new(v.as_bytes()))
             .unwrap()
-            .output
+            .screens
     };
-    assert!(!output(&view(|_| {})));
-    for stage in [
-        hook::STAGE_CANDIDATE,
-        hook::STAGE_ROUTING,
-        hook::STAGE_RESPONSE,
-        hook::STAGE_OUTPUT,
-        hook::STAGE_OUTPUT + 1,
+    assert!(!screens(&view(|_| {})));
+    for (stage, expected) in [
+        (hook::STAGE_CANDIDATE, false),
+        (hook::STAGE_ROUTING, false),
+        (hook::STAGE_RESPONSE, false),
+        (hook::STAGE_OUTPUT, true),
+        (hook::STAGE_SEND, true),
+        (99, false),
     ] {
         let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
-        assert_eq!(output(&v), stage == hook::STAGE_OUTPUT, "{stage}");
+        assert_eq!(screens(&v), expected, "{stage}");
     }
 }
 
@@ -227,18 +228,45 @@ fn each_stage_constant_projects_its_own_word_and_an_unknown_stage_projects_none(
         (hook::STAGE_CANDIDATE, "candidate"),
         (hook::STAGE_ROUTING, "routing"),
         (hook::STAGE_RESPONSE, "response"),
+        (hook::STAGE_OUTPUT, "output"),
+        (hook::STAGE_SEND, "send"),
     ] {
         let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
-        let notify = text(Op::Notify, &v);
-        assert!(
-            notify.contains(&format!(r#""stage":{{"at":"{word}"}}"#)),
-            "{stage}: {notify}"
-        );
+        for op in [Op::Decide, Op::Notify] {
+            let body = text(op, &v);
+            assert!(
+                body.contains(&format!(r#""stage":{{"at":"{word}"}}"#)),
+                "{stage}: {body}"
+            );
+        }
     }
-    for stage in [0, hook::STAGE_OUTPUT + 1, u64::MAX] {
+    for stage in [0, 99, u64::MAX] {
         let v = view(|v| v.put_fact(hook::S_STAGE, stage).unwrap());
         assert!(!text(Op::Notify, &v).contains("\"stage\""), "{stage}");
     }
+}
+
+#[test]
+fn a_later_output_window_carries_the_released_tail_before_it() {
+    let window = |tail: &[u8]| {
+        let mut v = Reply::new();
+        v.put_fact(hook::S_STAGE, hook::STAGE_OUTPUT).unwrap();
+        v.put_fact_text(hook::S_GROUP, "g").unwrap();
+        v.put_fact_text(hook::S_KEY_ID, "k1").unwrap();
+        v.put(htag::CONTENT, b"cdef").unwrap();
+        v.put(htag::PRIOR_TAIL, tail).unwrap();
+        text(Op::Decide, &v)
+    };
+    // base64("cdef"), base64("sk-live-ab")
+    assert_eq!(
+        window(b"sk-live-ab"),
+        concat!(
+            r#"{"candidates":[],"context":{},"request":{"content_base64":"Y2RlZg==","fields":{},"group":"g","#,
+            r#""prior_tail_base64":"c2stbGl2ZS1hYg==","user":{"key_id":"k1"}},"#,
+            r#""stage":{"at":"output"},"op":"decide"}"#
+        )
+    );
+    assert!(!window(b"").contains("prior_tail"));
 }
 
 #[test]
