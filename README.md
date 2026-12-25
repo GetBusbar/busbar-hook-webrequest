@@ -56,6 +56,7 @@ plugins:
 
 hooks:
   remote-policy:
+    kind: gate
     module: webrequest
     settings:
       url: https://policy.example.com/busbar/hook
@@ -68,11 +69,15 @@ pools:
     hooks: [remote-policy]
 ```
 
+Setting `kind: gate` is required to enforce routing or screening decisions. A hook definition with
+no `kind:` defaults to `kind: tap` (an audit-only observer that receives `notify` calls and never
+reads or enforces replies).
+
 The hook serves the route (`decide`), rewrite (`transform`) and notify (`notify`) points. Core
 applies the following, not the plugin:
 
 - the binding's `on_error` policy when a `decide` or `transform` fails;
-- the instance's `limits.timeout_ms` for the FETCH;
+- the hook's `hooks.<name>.timeout_ms` for the FETCH;
 - the `prompt:` / `user:` grants that decide which content and identity reach the envelope.
 
 `url` may be written as a secret reference. Core resolves it to a plain string before `check` and
@@ -83,7 +88,7 @@ applies the following, not the plugin:
 | Key | Type | Required | Default | Constraints |
 |---|---|---|---|---|
 | `url` | string | yes | — | Must parse as an `http://` or `https://` URL with a host. Any `user:pass@` userinfo is removed from the URL and sent as a `Basic` `authorization` header. The fragment is never sent. See [URL and credential rules](#url-and-credential-rules). |
-| `timeout_ms` | unsigned integer that fits `u64`, or `null` | no | none (schema states `5000`) | Legacy key. `open` moves it to core's `limits.timeout_ms`, clamped to `[1, 5000]` (a clamp is logged under 7154), and removes it from the settled settings. A float (`1.0`), `-0` or a value past `u64` is refused. `null` is dropped and sets no limit. When absent, the plugin sets no limit and core's own applies. Because the settings schema states `5000` as the default, a config form that fills in defaults writes a 5000 ms limit. |
+| `timeout_ms` | unsigned integer that fits `u64`, or `null` | no | none (schema states `5000`) | Legacy key. `open` moves it to core's `hooks.<name>.timeout_ms` limit, clamped to `[1, 5000]` (a clamp is logged under 7154), and removes it from the settled settings. A float (`1.0`), `-0` or a value past `u64` is refused. `null` is dropped and sets no limit. When absent, the plugin sets no limit and core's own applies. Because the settings schema states `5000` as the default, a config form that fills in defaults writes a 5000 ms limit. |
 
 Other rules:
 
@@ -136,23 +141,27 @@ Keys are in byte order, with `op` last.
   - `tags` and `labels` (the member's key/value attributes);
   - `cost`: one `{class, expected_units, price_per_unit}` per cost term, with `price_per_unit: null`
     for an unpriced term;
-  - live signals: `weight`, `available_concurrency`, `latency_ms`, `rate_headroom` and
-    `budget_remaining`.
-- **`context`**: `budget` buckets and `budget_remaining`.
+  - live signals: `weight`, `available_concurrency` (`4294967295` means uncapped), `latency_ms`,
+    `rate_headroom` and `budget_remaining` (request count for a candidate, whereas
+    `context.budget_remaining` is in micro-units).
+- **`context`**: `budget` buckets (with `budget_group` and `spend_micros_at_current_rate` omitted
+  when absent) and `budget_remaining` (in micro-units).
 - **`stage`**:
   - `at` is one of `candidate`, `routing`, `response`, `output` or `send`;
-  - `attempt_number`, `member`, `outcome`, `previous_failure`, `remaining_candidates` and `status`,
-    when present.
+  - `attempt_number`, `final` (`true` on the final window of a streamed unit), `member`, `outcome`,
+    `previous_failure`, `remaining_candidates`, `resend` (`true` when content was already screened on
+    an earlier attempt) and `status`, when present.
 - **`notify`** envelopes carry no candidates, no budget and no user.
 
-The hook forwards the view's records as they are and names no plane's request format. The plane
-states what it projects. A view that states one field or label key twice fails the hook.
+The hook forwards the recognized view records listed above and names no plane's request format;
+other signals in the view are ignored. The plane states what it projects. A view that states one
+field or label key twice fails the hook.
 
 ### Replies (`decide`)
 
 | Reply | Meaning |
 |---|---|
-| `{"reject": {"status": 403, "message": ".."}}` | Refuse the request. A `status` that is not an integer fitting `u16` is dropped. Takes precedence over everything else. |
+| `{"reject": {"status": 403, "message": ".."}}` | Refuse the request. A `status` that is not an integer fitting `u16` is dropped; core turns any reject status outside 400-499 into 403. Takes precedence over everything else. |
 | `{"restrict": {"tags_any": ["..", ..]}}` | Narrow to candidates carrying any of the tags. Tags are trimmed and empty ones dropped. A missing `tags_any`, a non-string tag or one containing NUL is invalid. Takes precedence over `order`, `prioritize` and `abstain`. |
 | `{"order": [i, ..]}` | Prefer this order of candidate indices (`u32`). An empty order is an abstain. |
 | `{"prioritize": [i, ..]}` | Prefer an unordered set of candidate indices. An empty set is an abstain. |
@@ -231,13 +240,13 @@ binding's `on_error` applies:
 An error status is reported with the backend status fact. An abstain is only ever deliberate. It
 happens in three cases:
 
-- every verdict field read by the current operation is absent or counts as absent, with no
-  unrecognized key and no `"abstain": false`, for example `{}`, `{"abstain":null}`,
-  `{"reject":false}`, `{"order":null}` (`decide`), or `{"rewrite":false}` / `{"order":[0]}`
-  (`transform`, which recognizes `order` but ignores decision fields);
+- every verdict field read by the current operation is absent or counts as absent (including an
+  empty `order` or `prioritize` for `decide`), with no unrecognized key and no `"abstain": false`,
+  for example `{}`, `{"abstain":null}`, `{"report":{}}`, `{"reject":false}`, `{"order":null}` or
+  `{"order":[]}` (`decide`), or `{"rewrite":false}` / `{"order":[0]}` (`transform`, which recognizes
+  `order` and `report` but ignores decision fields);
 - the reply says `"abstain": true` with no active `reject`, and no active `restrict` (`decide`,
-  which still validates `order` and `prioritize` first) or rewrite field (`transform`);
-- for `decide`, the reply gives an empty `order` or `prioritize`.
+  which still validates `order` and `prioritize` first) or rewrite field (`transform`).
 
 `notify` is fire-and-forget. It is a status-only FETCH, so the response body is never read. A 2xx
 or 3xx counts as delivered. Any other final status, or a transport failure, logs a dropped
@@ -296,7 +305,7 @@ compatible: a `{op, ...projection}` POST and an `{order|abstain|reject|restrict|
 - **Failures.** A failed `decide`/`transform` (transport, timeout, non-2xx status including 3xx and
   600–999, or an invalid reply) fails the hook and `on_error` applies; it was previously answered
   as `{}`.
-- **`timeout_ms`.** `timeout_ms` is now core's `limits.timeout_ms`, converted on `open`.
+- **`timeout_ms`.** `timeout_ms` is now core's `hooks.<name>.timeout_ms`, converted on `open`.
 - **Credentials.** Userinfo with an encoded `:` in the user name, invalid UTF-8, or control
   characters is refused instead of being sent altered.
 

@@ -145,8 +145,8 @@ fn a_decide_projection_writes_every_optional_member() {
             r#""provider":"p2","rate_headroom":0.75,"tags":["fast","eu"],"tier":"gold","weight":2}],"#,
             r#""context":{"budget":[{"bucket_id":"b1","budget_group":"team","budget_period":"monthly","#,
             r#""remaining_micros":9,"spend_micros_at_current_rate":4,"window_start":1700000000},"#,
-            r#"{"bucket_id":"b2","budget_group":null,"budget_period":"daily","remaining_micros":-1,"#,
-            r#""spend_micros_at_current_rate":0,"window_start":0}],"budget_remaining":-7},"#,
+            r#"{"bucket_id":"b2","budget_period":"daily","remaining_micros":-1,"#,
+            r#""window_start":0}],"budget_remaining":-7},"#,
             r#""request":{"fields":{"size":"5"},"group":"g","#,
             r#""user":{"key_id":"k1","key_name":"n1","user":"u1"}},"#,
             r#""op":"decide"}"#
@@ -375,4 +375,31 @@ fn a_json_string_escapes_each_byte_as_1_5_5_wrote_it() {
     expected.push('"');
     assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
     assert_eq!(expected, busbar_plugin_sdk::json::to_string(&all).unwrap());
+}
+
+#[test]
+fn stage_final_and_resend_signals_are_projected() {
+    let mut v = Reply::new();
+    v.put_fact(hook::S_STAGE, hook::STAGE_OUTPUT).unwrap();
+    v.put_fact(hook::S_FINAL, 1).unwrap();
+    v.put_fact(hook::S_RESEND, 1).unwrap();
+    let body = text(Op::Decide, &v);
+    assert!(
+        body.contains(r#""stage":{"at":"output","final":true,"resend":true}"#),
+        "{body}"
+    );
+}
+
+#[test]
+fn non_finite_floats_serialize_as_null() {
+    let mut out = busbar_plugin_sdk::secure::SecureVec::new();
+    let mut o = crate::json::Obj::open(&mut out).unwrap();
+    o.float("nan", f64::NAN).unwrap();
+    o.float("inf", f64::INFINITY).unwrap();
+    o.float("neg_inf", f64::NEG_INFINITY).unwrap();
+    o.close().unwrap();
+    assert_eq!(
+        std::str::from_utf8(&out).unwrap(),
+        r#"{"nan":null,"inf":null,"neg_inf":null}"#
+    );
 }

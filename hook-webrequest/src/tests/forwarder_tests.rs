@@ -32,6 +32,19 @@ fn the_url_credential_is_sent_as_the_last_header() {
             ("accept", &b"*/*"[..]),
         ]
     );
+    for empty_cred in ["https://@h.example/hook", "https://:@h.example/hook"] {
+        let t = target(empty_cred).unwrap();
+        assert!(t.authorization.is_none(), "{empty_cred}");
+        let (all, sent) = headers(t.authorization.as_deref());
+        assert_eq!(
+            &all[..sent],
+            &[
+                ("content-type", &b"application/json"[..]),
+                ("accept", &b"*/*"[..]),
+            ],
+            "{empty_cred}"
+        );
+    }
 }
 
 #[test]
@@ -56,7 +69,15 @@ fn a_failed_fetch_fails_the_hook_with_its_own_status_and_code() {
     );
     assert_eq!(
         transport_text(NeedErr::Timeout),
-        "webrequest: request failed: error sending request"
+        "webrequest: request failed: timed out"
+    );
+    assert_eq!(
+        transport_text(NeedErr::Denied),
+        "webrequest: request failed: egress denied"
+    );
+    assert_eq!(
+        transport_text(NeedErr::Tls),
+        "webrequest: request failed: TLS error"
     );
     assert_eq!(
         tap_transport_text(NeedErr::Limit),

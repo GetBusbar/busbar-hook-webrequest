@@ -41,6 +41,7 @@ const KNOWN_REPLY_KEYS: &[&str] = &[
     "abstain",
     "rewrite",
     "rewrite_base64",
+    "report",
 ];
 
 #[derive(Debug)]
@@ -169,14 +170,13 @@ pub(crate) fn lower_decision(reply: &ReplyValue) -> Result<Decision<'_>, &'stati
     if abstain == Some(true) {
         return Ok(Decision::Abstain);
     }
-    if let Some(set) = prioritize {
-        return if order.is_some() {
-            Err(INVALID_DECISION)
-        } else {
-            Ok(Decision::Prioritize(set))
-        };
+    if order.is_some() && prioritize.is_some() {
+        return Err(INVALID_DECISION);
     }
-    if let Some(order) = order {
+    if let Some(set) = prioritize.filter(|s| !s.is_empty()) {
+        return Ok(Decision::Prioritize(set));
+    }
+    if let Some(order) = order.filter(|o| !o.is_empty()) {
         return Ok(Decision::Prefer(order));
     }
     if abstain == Some(false) {

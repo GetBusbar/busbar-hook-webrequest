@@ -131,6 +131,7 @@ fn view() -> Vec<u8> {
 }
 
 struct Call1 {
+    status: Status,
     need: Vec<u8>,
     said: Said,
 }
@@ -154,8 +155,9 @@ fn drive_view(view: Vec<u8>, point: u32, status: u64, body: &[u8]) -> Call1 {
     };
     let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
     let mut chain = None;
+    let mut final_status = None;
     match inst.start(kind::slot::on_io, bufs, pack, &mut lease) {
-        Started::Done(_) => {}
+        Started::Done(st) => final_status = Some(st),
         Started::Need(c) => chain = Some(c),
     }
     let mut answer = lease.with_answer(<[u8]>::to_vec);
@@ -169,7 +171,10 @@ fn drive_view(view: Vec<u8>, point: u32, status: u64, body: &[u8]) -> Call1 {
         let mut done = false;
         match c.resume(fetch_answer(status, body), &mut lease) {
             Resumed::Need => {}
-            Resumed::Done(_, _) => done = true,
+            Resumed::Done(st, _) => {
+                final_status = Some(st);
+                done = true;
+            }
         }
         answer = lease.with_answer(<[u8]>::to_vec);
         if done {
@@ -178,6 +183,7 @@ fn drive_view(view: Vec<u8>, point: u32, status: u64, body: &[u8]) -> Call1 {
     }
     assert!(chain.is_none(), "the call finished");
     Call1 {
+        status: final_status.expect("final status recorded"),
         need,
         said: decode(&answer),
     }
@@ -204,6 +210,7 @@ fn assert_posted(call: &Call1, op_word: &str) {
 #[test]
 fn promise_webrequest_decide_is_posted_and_an_order_reply_is_relayed() {
     let call = drive(kind::POINT_ROUTE, 200, br#"{"order":[2,0,1]}"#);
+    assert_eq!(call.status, Status::OK);
     assert_posted(&call, "decide");
     assert_eq!(call.said.verb, Some(kind::VERB_PREFER));
     assert_eq!(call.said.order, vec![2, 0, 1]);
@@ -212,6 +219,7 @@ fn promise_webrequest_decide_is_posted_and_an_order_reply_is_relayed() {
 #[test]
 fn promise_webrequest_decide_relays_each_verdict_the_reply_states() {
     let call = drive(kind::POINT_ROUTE, 200, br#"{"prioritize":[3,1]}"#);
+    assert_eq!(call.status, Status::OK);
     assert_posted(&call, "decide");
     assert_eq!(call.said.verb, Some(kind::VERB_PRIORITIZE));
     assert_eq!(call.said.order, vec![3, 1]);
@@ -221,6 +229,7 @@ fn promise_webrequest_decide_relays_each_verdict_the_reply_states() {
         200,
         br#"{"reject":{"status":429,"message":"slow"}}"#,
     );
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_REJECT));
     assert_eq!(call.said.reject_status, 429);
     assert_eq!(call.said.message.as_deref(), Some("slow"));
@@ -230,16 +239,19 @@ fn promise_webrequest_decide_relays_each_verdict_the_reply_states() {
         200,
         br#"{"restrict":{"tags_any":["a","b"]}}"#,
     );
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_RESTRICT));
     assert_eq!(call.said.restrict, vec!["a".to_owned(), "b".to_owned()]);
 
     let call = drive(kind::POINT_ROUTE, 200, b"{}");
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN));
 }
 
 #[test]
 fn promise_webrequest_transform_is_posted_and_a_rewrite_reply_is_relayed() {
     let call = drive(kind::POINT_REWRITE, 200, br#"{"rewrite":{"items":[1,2]}}"#);
+    assert_eq!(call.status, Status::OK);
     assert_posted(&call, "transform");
     assert_eq!(call.said.verb, Some(kind::VERB_REWRITE));
     assert_eq!(
@@ -252,6 +264,7 @@ fn promise_webrequest_transform_is_posted_and_a_rewrite_reply_is_relayed() {
         200,
         br#"{"rewrite_base64":"AG5vdCBqc29u"}"#,
     );
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_REWRITE));
     assert_eq!(call.said.rewrite.as_deref(), Some(&b"\0not json"[..]));
 
@@ -260,17 +273,20 @@ fn promise_webrequest_transform_is_posted_and_a_rewrite_reply_is_relayed() {
         200,
         br#"{"reject":{"status":451,"message":"m"}}"#,
     );
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_REJECT));
     assert_eq!(call.said.reject_status, 451);
     assert_eq!(call.said.message.as_deref(), Some("m"));
 
     let call = drive(kind::POINT_REWRITE, 200, b"{}");
+    assert_eq!(call.status, Status::OK);
     assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN));
 }
 
 #[test]
 fn promise_webrequest_notify_is_posted_and_never_changes_the_request() {
     let call = drive(kind::POINT_NOTIFY, 200, br#"{"reject":{"message":"no"}}"#);
+    assert_eq!(call.status, Status::OK);
     assert_posted(&call, "notify");
     assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN));
 }
@@ -298,16 +314,19 @@ fn promise_webrequest_a_screening_stage_releases_content_only_on_an_abstain() {
                 "the envelope names the {word} stage"
             );
             let reply = String::from_utf8_lossy(body);
+            assert_eq!(call.status, Status::FAILED, "{word}: {reply}");
             assert_eq!(call.said.error, Some(7151), "{word}: {reply}");
             assert_eq!(call.said.verb, None, "{word}: {reply}");
         }
 
         let call = screen(br#"{"reject":{"status":403,"message":"refused"}}"#);
+        assert_eq!(call.status, Status::OK, "{word}");
         assert_eq!(call.said.verb, Some(kind::VERB_REJECT), "{word}");
         assert_eq!(call.said.reject_status, 403, "{word}");
         assert_eq!(call.said.error, None, "{word}");
 
         let call = screen(br#"{"abstain":true}"#);
+        assert_eq!(call.status, Status::OK, "{word}");
         assert_eq!(call.said.verb, Some(kind::VERB_ABSTAIN), "{word}");
         assert_eq!(call.said.error, None, "{word}");
     }

@@ -89,7 +89,17 @@ impl Hook for Webrequest {
         };
         // Drop the guarded POST body as soon as FETCH completes so request content is wiped early.
         let (sent, screens) = {
-            let envelope = view.read(|view| projection::write(op, view))?;
+            let envelope = match view.read(|view| projection::write(op, view)) {
+                Ok(envelope) => envelope,
+                Err(fail) => {
+                    if op == Op::Notify {
+                        let why = cold::notify_view_dropped(fail.text());
+                        cx.services().log_error(level::WARN, NOTIFY_DROPPED, &why);
+                        return Ok(out.abstain()?);
+                    }
+                    return Err(fail.with_error(FORWARD_FAILED));
+                }
+            };
             (self.forward(cx, op, &envelope.body).await, envelope.screens)
         };
         if op == Op::Notify {

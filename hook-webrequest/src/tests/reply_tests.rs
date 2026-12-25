@@ -242,6 +242,18 @@ fn a_rewrite_at_a_screening_stage_fails_instead_of_abstaining() {
         })
     );
     for text in [
+        r#"{"reject":null,"rewrite":{"a":1}}"#,
+        r#"{"reject":false,"rewrite":{"a":1}}"#,
+        r#"{"reject":null,"rewrite_base64":"AA=="}"#,
+        r#"{"reject":false,"rewrite_base64":"AA=="}"#,
+    ] {
+        assert_eq!(
+            lower_screen_decision(&json(text)),
+            Err(REWRITE_AT_SCREEN),
+            "{text}"
+        );
+    }
+    for text in [
         "{}",
         "[]",
         r#"{"abstain":true}"#,
@@ -324,6 +336,21 @@ fn rewrites_lower_to_an_opaque_document() {
     assert_eq!(
         lower_rewrite(&json(r#"{"rewrite":[1]}"#), &mut scratch),
         Ok(Rewrite::Replace(b"[1]"))
+    );
+    assert_eq!(
+        lower_rewrite(&json(r#"{"abstain":true,"rewrite":[1]}"#), &mut scratch),
+        Ok(Rewrite::Replace(b"[1]"))
+    );
+    assert_eq!(
+        lower_rewrite(
+            &json(r#"{"abstain":true,"rewrite_base64":"AA=="}"#),
+            &mut scratch
+        ),
+        Ok(Rewrite::Replace(&[0]))
+    );
+    assert_eq!(
+        lower_rewrite(&json(r#"{"report":{"score":0.1}}"#), &mut scratch),
+        Ok(Rewrite::Abstain)
     );
     assert_eq!(
         lower_rewrite(
@@ -624,10 +651,31 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
         lower_decision(&json(r#"{"abstain":true}"#)),
         Ok(Decision::Abstain)
     );
+    assert_eq!(
+        lower_decision(&json(r#"{"report":{"score":0.1}}"#)),
+        Ok(Decision::Abstain)
+    );
     assert_ranking(
         &json(r#"{"abstain":false,"order":[1,0]}"#),
         "prefer",
         &[1, 0],
+    );
+    assert_ranking(
+        &json(r#"{"order":[1,0],"extra_field":1}"#),
+        "prefer",
+        &[1, 0],
+    );
+    assert_ranking(
+        &json(r#"{"prioritize":[0],"extra_field":1}"#),
+        "prioritize",
+        &[0],
+    );
+    assert_eq!(
+        lower_decision(&json(r#"{"reject":{"status":403},"extra_field":1}"#)),
+        Ok(Decision::Reject {
+            status: Some(403),
+            message: ""
+        })
     );
     let mut scratch = SecureVec::new();
     for bad in [
@@ -645,6 +693,32 @@ fn unrecognized_or_false_abstain_replies_do_not_become_abstentions() {
         assert!(
             lower_rewrite(&json(bad), &mut scratch).is_err(),
             "rewrite should refuse {bad}"
+        );
+    }
+    for bad in [
+        r#"{"order":[],"abstain":false}"#,
+        r#"{"prioritize":[],"abstain":false}"#,
+    ] {
+        assert_eq!(lower_decision(&json(bad)), Err(INVALID_DECISION), "{bad}");
+        assert_eq!(
+            lower_screen_decision(&json(bad)),
+            Err(INVALID_DECISION),
+            "{bad}"
+        );
+    }
+    for bad in [
+        r#"{"order":[],"rejected":{"status":403}}"#,
+        r#"{"prioritize":[],"rejected":{"status":403}}"#,
+    ] {
+        assert_eq!(
+            lower_decision(&json(bad)),
+            Err(UNKNOWN_DECISION_FIELD),
+            "{bad}"
+        );
+        assert_eq!(
+            lower_screen_decision(&json(bad)),
+            Err(UNKNOWN_DECISION_FIELD),
+            "{bad}"
         );
     }
     assert_eq!(

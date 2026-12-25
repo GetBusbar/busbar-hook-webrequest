@@ -90,6 +90,8 @@ struct View<'a> {
     stage: Option<u64>,
     stage_member: Option<&'a str>,
     attempt: Option<u64>,
+    is_final: bool,
+    resend: bool,
     outcome: Option<&'a str>,
     previous_failure: Option<&'a str>,
     status: Option<u64>,
@@ -186,6 +188,8 @@ impl<'a> View<'a> {
                 self.budget_remaining = Some(value as i64);
             }
             Signal::ATTEMPT => self.attempt = Some(value),
+            Signal::FINAL if value != 0 => self.is_final = true,
+            Signal::RESEND if value != 0 => self.resend = true,
             Signal::STATUS => self.status = Some(value),
             Signal::REMAINING_CANDIDATES => self.remaining_candidates = Some(value),
             Signal::STAGE => self.stage = Some(value),
@@ -388,16 +392,14 @@ fn candidate_json(out: &mut SecureVec, c: &Candidate<'_>) -> Result<(), Full> {
 fn bucket_json(out: &mut SecureVec, b: &Bucket<'_>) -> Result<(), Full> {
     let mut o = Obj::open(out)?;
     o.str("bucket_id", b.id)?;
-    o.with("budget_group", |out| match b.group {
-        Some(group) => json::string(out, group),
-        None => out.write_all(b"null").map_err(|_| Full),
-    })?;
+    if let Some(group) = b.group {
+        o.str("budget_group", group)?;
+    }
     o.str("budget_period", b.period)?;
     o.int("remaining_micros", b.remaining_micros)?;
-    o.int(
-        "spend_micros_at_current_rate",
-        b.spend_micros_at_current_rate.unwrap_or(0),
-    )?;
+    if let Some(spend) = b.spend_micros_at_current_rate {
+        o.int("spend_micros_at_current_rate", spend)?;
+    }
     o.uint("window_start", b.window_start_s)?;
     o.close()
 }
@@ -470,6 +472,9 @@ fn stage_json(out: &mut SecureVec, v: &View<'_>, at: &str) -> Result<(), Full> {
     if let Some(attempt) = v.attempt {
         o.uint("attempt_number", attempt)?;
     }
+    if v.is_final {
+        o.bool("final", true)?;
+    }
     if let Some(member) = v.stage_member {
         o.str("member", member)?;
     }
@@ -481,6 +486,9 @@ fn stage_json(out: &mut SecureVec, v: &View<'_>, at: &str) -> Result<(), Full> {
     }
     if let Some(remaining) = v.remaining_candidates {
         o.uint("remaining_candidates", remaining)?;
+    }
+    if v.resend {
+        o.bool("resend", true)?;
     }
     if let Some(status) = v.status {
         o.uint("status", status)?;

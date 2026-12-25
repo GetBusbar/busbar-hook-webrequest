@@ -89,7 +89,24 @@ fn limit_exceeded() -> String {
 pub(crate) fn transport_text(e: NeedErr) -> String {
     match e {
         NeedErr::Limit => limit_exceeded(),
-        _ => format!("{ALIAS}: request failed: error sending request"),
+        NeedErr::Timeout => format!("{ALIAS}: request failed: timed out"),
+        NeedErr::Denied => format!("{ALIAS}: request failed: egress denied"),
+        NeedErr::Tls => format!("{ALIAS}: request failed: TLS error"),
+        NeedErr::Closed => format!("{ALIAS}: request failed: connection closed"),
+        NeedErr::Unavailable => format!("{ALIAS}: request failed: target unavailable"),
+        NeedErr::Absent => format!("{ALIAS}: request failed: target not found"),
+        NeedErr::Taken => format!("{ALIAS}: request failed: conflict"),
+        NeedErr::Skipped => format!("{ALIAS}: request failed: request skipped"),
+        NeedErr::Invalid => format!("{ALIAS}: request failed: invalid request"),
+    }
+}
+
+#[cold]
+pub(crate) fn notify_view_dropped(text: &str) -> String {
+    if text.is_empty() {
+        format!("{ALIAS}: malformed view; notify dropped")
+    } else {
+        format!("{text}; notify dropped")
     }
 }
 
@@ -98,7 +115,6 @@ pub(crate) fn transport_text(e: NeedErr) -> String {
 pub(crate) fn tap_transport_text(e: NeedErr) -> String {
     match e {
         NeedErr::Limit => format!("{ALIAS}: request failed: a core limit was exceeded"),
-        NeedErr::Timeout => format!("{ALIAS}: request failed: timed out"),
         _ => transport_text(e),
     }
 }

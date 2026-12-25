@@ -96,8 +96,9 @@ fn a_refusal_never_echoes_the_url() {
     const NOT_HTTP: &str =
         "webrequest: settings.url must be an http:// or https:// URL (got '***')";
     const AMBIGUOUS: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got 'https://***'); write an '@' meant for the path as %40";
-    // Schemeless `admin:hunter2@h.example` parses with scheme `admin`, which must also be masked.
-    const AMBIGUOUS_MASKED: &str = "webrequest: settings.url is ambiguous: an '@' follows the host, so a credential may be read as a host (got '***'); write an '@' meant for the path as %40";
+    // Schemeless `admin:hunter2@h.example` has no authority; report missing scheme and mask it.
+    const MISSING_SCHEME: &str =
+        "webrequest: settings.url is missing an http:// or https:// scheme (got '***')";
     for (raw, words, secrets) in [
         (
             "ftp://user:hunter2@h.example/",
@@ -111,8 +112,13 @@ fn a_refusal_never_echoes_the_url() {
         ),
         (
             "admin:hunter2@h.example",
-            AMBIGUOUS_MASKED,
+            MISSING_SCHEME,
             &["admin", "hunter2", "h.example"][..],
+        ),
+        (
+            "user:pw@policy.example.com/hook",
+            MISSING_SCHEME,
+            &["user", "pw", "policy.example.com"][..],
         ),
     ] {
         let why = target(raw).expect_err("refused");
@@ -185,7 +191,11 @@ fn a_malformed_bag_is_refused_without_echoing_it() {
 #[test]
 fn the_debug_form_of_a_converted_bag_shows_no_credential() {
     let loaded = load(br#"{"url":"https://user:hunter2@h.example/","timeout_ms":250}"#).unwrap();
-    assert!(!format!("{:?}", loaded.converted).contains("hunter2"));
+    let debug = format!("{:?}", loaded.converted);
+    assert!(!debug.contains("hunter2"), "{debug}");
+    // Also reject a byte-list rendering of the credential ("hunter2" = [104, 117, 110, ...]).
+    assert!(!debug.contains("104, 117, 110"), "{debug}");
+    assert!(!debug.contains("h.example"), "{debug}");
 }
 
 #[test]

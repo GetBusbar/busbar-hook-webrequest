@@ -69,6 +69,13 @@ impl<'a> Obj<'a> {
         string(self.out, value)
     }
 
+    pub(crate) fn bool(&mut self, name: &str, value: bool) -> Result<(), Full> {
+        self.key(name)?;
+        self.out
+            .write_all(if value { b"true" } else { b"false" })
+            .map_err(|_| Full)
+    }
+
     pub(crate) fn uint(&mut self, name: &str, value: u64) -> Result<(), Full> {
         self.key(name)?;
         write!(self.out, "{value}").map_err(|_| Full)

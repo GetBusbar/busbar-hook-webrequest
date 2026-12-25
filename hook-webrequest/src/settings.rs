@@ -533,6 +533,12 @@ pub(crate) fn parsed(raw: &str) -> Result<Parsed, String> {
     let bare = std::str::from_utf8(&split.bare)
         .map_err(|_| format!("{ALIAS}: settings.url is not a valid URL"))?;
     if bare.contains('@') {
+        if split.authority.is_none() {
+            return Err(format!(
+                "{ALIAS}: settings.url is missing an http:// or https:// scheme (got '{}')",
+                scheme_echo(raw, false)
+            ));
+        }
         return Err(ambiguous(raw, &split));
     }
     let url = url::Url::parse(bare)
